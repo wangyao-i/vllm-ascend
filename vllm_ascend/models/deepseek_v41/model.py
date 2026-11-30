@@ -994,9 +994,10 @@ class DeepseekV41DecoderLayer(nn.Module):
     # ``aclnnHcPre ... not in libopapi.so``, and its premix branch never produced a
     # usable ``rstd`` on a 1:1 part (``pre`` stayed at ``sigmoid(base)`` while ``y``
     # was already correct). The delivered package's ``mhc_pre_sinkhorn`` runs the
-    # same aclnn kernels V4 already uses on A6, but it only accepts a 4096/7168-wide
-    # mixed projection (``EZ1008`` otherwise), it rejects ``pre_mix`` (``EZ1001``:
-    # premix is A2/A3 only) and it rejects fewer than 20 Sinkhorn rounds.
+    # same aclnn kernels V4 already uses on A6, but the widths it accepts are narrow:
+    # 7168 runs, while the model's native 5120 and the padded 8192 both fail with
+    # ``EZ1008`` (4096 has not been measured). It also rejects ``pre_mix``
+    # (``EZ1001``: premix is A2/A3 only) and fewer than 20 Sinkhorn rounds.
     _HC_PRE_DELIVERED_WIDTHS = (4096, 7168)
 
     def _hc_pre_delivered(self, x, hc_fn, hc_scale, hc_base, pre_mix):
@@ -1043,29 +1044,6 @@ class DeepseekV41DecoderLayer(nn.Module):
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
         if self.hc_pre_width_alignment > 1:
             return self._hc_pre_delivered(x, hc_fn, hc_scale, hc_base, pre_mix)
-        align = self.hc_pre_width_alignment
-        pad = (-x.shape[-1]) % align if align > 1 else 0
-        if pad:
-            # The padded width changes the kernel's RMS denominator, so the
-            # padded weight is pre-scaled to compensate (see ``_pad_hc_fn``);
-            # ``hc_fn`` itself, the cache layout and the weights stay untouched.
-            dim = x.shape[-1]
-            x_padded = F.pad(x, (0, pad))
-            y, post, comb_frag, pre = torch.ops._C_ascend.npu_hc_pre_v3(
-                x_padded,
-                self._padded_hc_fn(hc_fn, dim, pad),
-                hc_scale,
-                hc_base,
-                pre_mix,
-                hc_mult=self.hc_mult,
-                hc_sinkhorn_iters=self.hc_sinkhorn_iters,
-                norm_eps=self.norm_eps,
-                hc_eps=self.hc_eps,
-            )
-            # ``y`` is ``sum(hc) pre_mix * x`` in the premix kernels, so the padded
-            # columns only add zeros and it is already exact; only the logits are
-            # built from ``rstd`` and needed the weight compensation.
-            return y[..., :dim], post, comb_frag, pre
         return torch.ops._C_ascend.npu_hc_pre_v3(
             x,
             hc_fn,

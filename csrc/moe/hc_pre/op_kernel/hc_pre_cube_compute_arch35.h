@@ -65,7 +65,9 @@ namespace HcPreNs
             return bL1BufferID_;
         }
 
-        __aicore__ inline void Init(int64_t aivPerAic = 2)
+        // No default: the cube:vector ratio comes from tiling, and a default of 2
+        // would silently restore the A5 layout on a 1:1 part.
+        __aicore__ inline void Init(int64_t aivPerAic)
         {
             // 仅 1:2 的 part 才把 M 对半投递给两个 AIV；1:1 的 part 由单个 AIV 拿整块。
             // AIC 上 GetSubBlockNum() 恒为 1，所以比例必须由 tiling 传进来。

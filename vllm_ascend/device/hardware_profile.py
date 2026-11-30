@@ -281,9 +281,10 @@ class HardwareProfile:
     # Number of int32 elements the packaged SparseFlashMla metadata operator
     # accepts. The value is fixed by the delivered operator ABI, not the model.
     smla_metadata_size: int = 1024
-    # Pad the DeepSeek-V4.1 mHC pre-mix input to a multiple of this many columns
-    # (1 disables padding). arch35's HcPre kernel never returns when the width
-    # misses the alignment, so the caller pads and slices the result back.
+    # Switch for routing the DeepSeek-V4.1 mHC pre-mix through the delivered
+    # ``mhc_pre_sinkhorn`` operator: 1 keeps the in-tree ``npu_hc_pre_v3`` call,
+    # any larger value takes the delivered path (which pads the mixed projection
+    # to 7168 itself). The number is not used as an alignment.
     hc_pre_width_alignment: int = 1
 
     def supports(self, capability: HardwareCapability) -> bool:
@@ -569,8 +570,10 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # CANN 9.3's packaged SparseFlashMla metadata rejects the 1024-int32
             # buffer the 9.2 operator accepts.
             smla_metadata_size=2048,
-            # arch35's HcPre kernel never returns unless the mixed-projection
-            # width is a multiple of 4096; the V4.1 width is 5120.
+            # A6 runs hc_pre through the delivered ``mhc_pre_sinkhorn`` operator,
+            # whose accepted widths are narrow: the model's native 5120 and the
+            # padded 8192 fail with EZ1008, 7168 runs. Only the "enabled" meaning
+            # of this value matters here.
             hc_pre_width_alignment=4096,
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
