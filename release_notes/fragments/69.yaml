@@ -1,0 +1,4 @@
+pr: 69
+entries:
+  - category: config
+    text: Added enable_op_early_start to additional_config to explicitly enable or disable operator early start during worker initialization. Omitting the option or setting it to null preserves the existing hardware policy.
