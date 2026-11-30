@@ -431,6 +431,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "force_moe_allgather": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
@@ -580,6 +581,11 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    # Debug/workaround switch: force the all-gather MoE communication path,
+    # bypassing the hardware policy, expert parallelism, and token-count based
+    # selection (see select_moe_comm_method). Takes precedence over
+    # enable_fused_mc2. Default False keeps the normal policy-based selection.
+    force_moe_allgather: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
@@ -821,6 +827,11 @@ class AscendConfig:
             self.enable_fused_mc2 = 0
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
+            )
+        if self.force_moe_allgather and self.enable_fused_mc2:
+            logger.warning_once(
+                "additional_config.force_moe_allgather is enabled; the fused MC2 / MegaMoe path "
+                "(additional_config.enable_fused_mc2) will not be used."
             )
 
         # mlapo_keep_prefill_weights preconditions: the prefill weights are only

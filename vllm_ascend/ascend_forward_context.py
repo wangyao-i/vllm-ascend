@@ -10,7 +10,6 @@ from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parall
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import logger
 
-import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -423,11 +422,11 @@ def select_moe_comm_method(
     mc2_tokens_capacity = get_mc2_tokens_capacity()
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
-    if envs_ascend.VLLM_ASCEND_FORCE_MOE_ALLGATHER:
+    if getattr(get_ascend_config(), "force_moe_allgather", False):
         # Debug/workaround switch: bypass policy, EP, and token-count based
         # selection and always use the all-gather MoE path.
         logger.info_once(
-            "VLLM_ASCEND_FORCE_MOE_ALLGATHER is set; forcing the all-gather MoE communication path.",
+            "additional_config.force_moe_allgather is enabled; forcing the all-gather MoE communication path.",
             scope="process",
         )
         moe_comm_type = MoECommType.ALLGATHER
