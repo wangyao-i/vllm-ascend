@@ -628,7 +628,9 @@ def test_c2_builder_prepares_shared_store_mask(
         for builder in builders
     ]
     expected = torch.full((5, 2), -1, dtype=torch.int32)
-    coordinates = torch.tensor([[-1, -1], [0, 5], [0, 7], [2, 0], [2, 1]], dtype=torch.int32)
+    # Compressed slots 5 and 7 sit inside reserved block 0 (``storage_block_size``
+    # is 32 rows), so the builder drops them; 64 and 65 land in block 2.
+    coordinates = torch.tensor([[-1, -1], [-1, -1], [-1, -1], [2, 0], [2, 1]], dtype=torch.int32)
     expected[stored_rows] = coordinates[stored_rows]
     pointer = metadata[0].slot_mapping.data_ptr()
     for result in metadata:
@@ -637,13 +639,15 @@ def test_c2_builder_prepares_shared_store_mask(
     torch.testing.assert_close(common.slot_mapping, original_slots)
 
     # New metadata must update the captured address and retain position parity
-    # even when a padded slot happens to contain a valid physical coordinate.
+    # even when a padded slot happens to contain a valid physical coordinate. The
+    # slots stay in block 2 here: a reserved-block slot would mask the parity bit
+    # with the null-page skip instead of exercising it.
     common.positions = torch.tensor([3, 4, 6, 8, 10])
-    common.slot_mapping = torch.tensor([11, 11, 15, 129, 131])
+    common.slot_mapping = torch.tensor([131, 131, 133, 129, 135])
     common.num_actual_tokens = 5
     replay = builders[0].build(0, common, full_graph_mode=full_graph_mode)
     assert replay.slot_mapping.data_ptr() == pointer
-    assert replay.slot_mapping.tolist() == [[0, 5], [-1, -1], [-1, -1], [-1, -1], [-1, -1]]
+    assert replay.slot_mapping.tolist() == [[2, 1], [-1, -1], [-1, -1], [-1, -1], [-1, -1]]
     idle = builders[0].build(0, common, skip_ring_state_update=True)
     assert idle.slot_mapping.data_ptr() == pointer
     assert idle.slot_mapping.tolist() == [[-1, -1]] * 5
@@ -867,8 +871,10 @@ def test_slot_mapping_is_shared_per_compatible_cache_group(config, runtime):
     ).build(0, common, common_v41_metadata=full_group_metadata)
 
     assert long_metadata.slot_mapping.data_ptr() == index_metadata.slot_mapping.data_ptr()
+    # Slot 1 completes compressed slot 0, which lives in reserved block 0, so it is
+    # dropped; slot 65 completes compressed slot 32 and stays writable.
     assert long_metadata.slot_mapping.tolist() == [
-        [0, 0],
+        [-1, -1],
         [-1, -1],
         [1, 0],
         [-1, -1],
@@ -913,9 +919,10 @@ def test_compressed_metadata_exposes_original_and_cache_coordinates(config, runt
     spec = specs["model.layers.2.self_attn.long_kv_cache"]
     builder = AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu"))
     # Request 0 starts halfway through a compression pair; request 1 ends
-    # with an incomplete pair. Only completed pairs become cache rows.
+    # with an incomplete pair. Only completed pairs become cache rows, and the
+    # slots sit outside reserved block 0 so the pairs stay visible.
     common = SimpleNamespace(
-        slot_mapping=torch.tensor([1, 2, 3, 65, 66]),
+        slot_mapping=torch.tensor([97, 98, 99, 65, 66]),
         positions=torch.tensor([1, 2, 3, 1, 2]),
         block_table_tensor=torch.tensor([[5, 7], [9, 0]]),
         query_start_loc=torch.tensor([0, 3, 5]),
@@ -935,10 +942,12 @@ def test_compressed_metadata_exposes_original_and_cache_coordinates(config, runt
     assert metadata.cache_seq_lens.tolist() == [2, 1]
     assert metadata.cmp_residual.tolist() == [0, 1]
     assert metadata.max_cache_seq_len == 2
+    # The completed pairs map to compressed slots 48, 49 and 32, i.e. block 1 rows
+    # 16, 17 and 0; the incomplete pairs stay at the skip marker.
     assert metadata.slot_mapping.tolist() == [
-        [0, 0],
+        [1, 16],
         [-1, -1],
-        [0, 1],
+        [1, 17],
         [1, 0],
         [-1, -1],
     ]
