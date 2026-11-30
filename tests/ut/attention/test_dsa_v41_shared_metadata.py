@@ -14,8 +14,14 @@ from tests.ut.attention.test_dsa_v41_cp import builders as pcp_builders
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 builders = pcp_builders
+
+
+def _smla_output() -> torch.Tensor:
+    """The published SMLA buffer is sized from the profile, so fake that size."""
+    return torch.zeros(get_current_hardware_profile().smla_metadata_size, dtype=torch.int32)
 
 
 class TestRoleMetadata:
@@ -38,12 +44,17 @@ class TestRoleMetadata:
         config.index_head_dim = 2
         monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: False)
         batch = _batch(2, 0, scenario)
-        output = torch.ones(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+        # SMLA sizes its buffer from the profile (the operator is told the same
+        # value), while the in-tree QLI metadata keeps the fixed 1024-int32 layout.
         monkeypatch.setattr(
-            torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", Mock(return_value=output), raising=False
+            torch.ops._C_ascend,
+            "npu_sparse_flash_mla_metadata",
+            Mock(side_effect=lambda *args, **kwargs: _smla_output().fill_(1)),
+            raising=False,
         )
+        qli_output = torch.ones(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
         monkeypatch.setattr(
-            torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", Mock(return_value=output), raising=False
+            torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", Mock(return_value=qli_output), raising=False
         )
         rope = ({LAYER: batch.positions.float()}, {LAYER: -batch.positions.float()})
         role_by_kind = {"swa": "SWA", "long_kv": "Attention", "index_k": "Indexer", "compressor_state": "State"}
@@ -144,7 +155,7 @@ class TestSharedPCPMetadata:
         monkeypatch.setattr(context_owner, "_prepare_graph_pcp_context", prepare)
         gather = Mock(wraps=torch.gather)
         monkeypatch.setattr(torch, "gather", gather)
-        smla = Mock(return_value=torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32))
+        smla = Mock(side_effect=lambda *args, **kwargs: _smla_output())
         monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
         batch = _batch(2, 0, "prefill")
         batch_cache: dict[Any, Any] = {}
@@ -381,7 +392,7 @@ class TestSharedPCPMetadata:
                 builder._supports_device_ops = True
                 builder._uses_a5_packed_cache = False
         output = torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
-        smla = Mock(return_value=output)
+        smla = Mock(side_effect=lambda *args, **kwargs: _smla_output())
         qli = Mock(return_value=output)
         slots = Mock(wraps=dsa_v41.compressed_slot_mapping)
         monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)

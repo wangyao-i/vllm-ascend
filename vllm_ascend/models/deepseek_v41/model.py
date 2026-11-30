@@ -1013,9 +1013,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         # width widens the denominator; the folded weight carries the reciprocal
         # (measured: ``pre`` 5.2e-06 off the reference with the fold, 4.9e-03 without).
         weight = self._padded_hc_fn(hc_fn, dim, pad) if pad else hc_fn
-        # The operator rejects ``numIters`` below 20 while the checkpoint asks for 3,
-        # so its ``comb`` is the 20-round fixed point; whether that is interchangeable
-        # with the 3-round one is still under accuracy test.
+        # The operator rejects ``numIters`` below 20; V4.1's checkpoint asks for 20 as
+        # well, so this is the model's own value with the operator's floor applied.
         iters = max(int(self.hc_sinkhorn_iters), 20)
         try:
             out = delivered_op("mhc_pre_sinkhorn")(
