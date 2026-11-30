@@ -72,6 +72,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Force MoE communication to use all-gather regardless of the hardware
+    # policy, expert parallelism, or token count. Intended as a debugging /
+    # workaround switch. If not set, the normal policy-based selection is used.
+    "VLLM_ASCEND_FORCE_MOE_ALLGATHER": lambda: bool(int(os.getenv("VLLM_ASCEND_FORCE_MOE_ALLGATHER", "0"))),
 }
 
 # end-env-vars-definition
