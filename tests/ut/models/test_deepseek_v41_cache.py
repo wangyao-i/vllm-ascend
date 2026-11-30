@@ -759,11 +759,14 @@ def test_in_place_weight_reload_refills_the_padded_hc_fn_buffer():
     ``reset_hc_pre_cache``. The buffer itself is kept because its address is an
     input of the captured full graph, and a replay reads memory, not Python.
     """
-    from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
+    from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, _hc_pre_pad_scale
 
     layer = object.__new__(DeepseekV41DecoderLayer)
     layer.hc_mult = 4
     layer._hc_fn_pad_cache = None
+    # The cached buffer is the zero-padded weight times ``sqrt(dim / (dim + pad))``,
+    # the compensation the padded RMS denominator needs.
+    fold = _hc_pre_pad_scale(4, 2)
     hc_fn = torch.zeros(2, 4 * 4)
     first = layer._padded_hc_fn(hc_fn, 4, 2)
     assert layer._padded_hc_fn(hc_fn, 4, 2) is first
@@ -774,14 +777,14 @@ def test_in_place_weight_reload_refills_the_padded_hc_fn_buffer():
     second = layer._padded_hc_fn(hc_fn, 4, 2)
     assert second is first, "the captured buffer address must stay stable"
     padded = second.view(2, 4, 6)
-    torch.testing.assert_close(padded[:, :, :4], torch.ones(2, 4, 4))
+    torch.testing.assert_close(padded[:, :, :4], torch.full((2, 4, 4), fold))
     torch.testing.assert_close(padded[:, :, 4:], torch.zeros(2, 4, 2))
 
     # Replacing the storage keeps the same buffer too.
     hc_fn.data = torch.full((2, 4 * 4), 2.0)
     third = layer._padded_hc_fn(hc_fn, 4, 2)
     assert third is first
-    torch.testing.assert_close(third.view(2, 4, 6)[:, :, :4], torch.full((2, 4, 4), 2.0))
+    torch.testing.assert_close(third.view(2, 4, 6)[:, :, :4], torch.full((2, 4, 4), 2.0 * fold))
 
 
 def test_candidate_blocks_pin_partial_tail_and_drop_unreachable_blocks():
@@ -1058,14 +1061,17 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
     monkeypatch.setattr(dsa_v41, "compressed_slot_mapping", compressed_slots)
     monkeypatch.setattr(dsa_v41, "get_cos_and_sin_dsa", rope)
 
-    def native_metadata(*args, **kwargs):
-        lengths = kwargs.get("seqused_ori_kv", kwargs.get("seqused_k"))
-        return torch.full(
-            (dsa_v41.V41_METADATA_BUFFER_SIZE,), int(lengths.sum()) + kwargs["cmp_ratio"], dtype=torch.int32
-        )
+    def native_metadata(size):
+        def build(*args, **kwargs):
+            lengths = kwargs.get("seqused_ori_kv", kwargs.get("seqused_k"))
+            return torch.full((size,), int(lengths.sum()) + kwargs["cmp_ratio"], dtype=torch.int32)
 
-    smla = Mock(side_effect=native_metadata)
-    qli = Mock(side_effect=native_metadata)
+        return build
+
+    # The published SMLA buffer follows the profile (2048 on A6) while the in-tree
+    # QLI metadata keeps its fixed 1024-int32 layout.
+    smla = Mock(side_effect=native_metadata(dsa_v41.get_current_hardware_profile().smla_metadata_size))
+    qli = Mock(side_effect=native_metadata(dsa_v41.V41_METADATA_BUFFER_SIZE))
     monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", qli, raising=False)
     for group_builders in builders:
