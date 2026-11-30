@@ -27,6 +27,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -61,6 +62,7 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
 )
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
+from vllm_ascend.device.delivered_op import delivered_op
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -793,6 +795,39 @@ def _hc_pre_pad_scale(dim: int, pad: int) -> float:
     return (dim / (dim + pad)) ** 0.5
 
 
+def _hc_pre_torch(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, sinkhorn_iters, norm_eps, hc_eps):
+    """Reference implementation of the in-tree mHC pre operator.
+
+    Used directly when the delivered operator cannot serve a width, and as the
+    fallback when it is missing. It follows
+    ``csrc/moe/hc_pre/op_kernel/hc_pre_m_k_split_core.h``: ``rstd`` is the inverse
+    RMS over the whole flattened row (``1 / sqrt(sum(x^2) / k + norm_eps)``),
+    ``mixes = x @ hc_fn^T * rstd``, ``pre = sigmoid(m_pre * scale[0] + base[:n]) +
+    hc_eps``, ``post = 2 * sigmoid(m_post * scale[1] + base[n:2n])``, and ``comb`` is
+    a row softmax shifted by ``hc_eps`` followed by ``sinkhorn_iters - 1`` rounds of
+    alternating row/column normalisation (``ProcessCompactSinkhorn``, with ``hc_eps``
+    in every denominator). ``y`` collapses ``x`` with ``pre_mix`` when one is given,
+    matching ``hc_collapse``.
+    """
+    n = hc_mult
+    tokens = x.shape[0]
+    x_float = x.float()
+    flat = x_float.reshape(tokens, -1)
+    rstd = torch.rsqrt(flat.square().mean(-1, keepdim=True) + norm_eps)
+    mixes = torch.matmul(flat, hc_fn.float().t()) * rstd
+    pre = torch.sigmoid(mixes[:, :n] * hc_scale[0] + hc_base[:n]) + hc_eps
+    post = 2.0 * torch.sigmoid(mixes[:, n : 2 * n] * hc_scale[1] + hc_base[n : 2 * n])
+    comb_mix = (mixes[:, 2 * n :] * hc_scale[2] + hc_base[2 * n : 2 * n + n * n]).reshape(tokens, n, n)
+    comb = torch.softmax(comb_mix, dim=-1) + hc_eps
+    comb = comb / (comb.sum(-2, keepdim=True) + hc_eps)
+    for _ in range(sinkhorn_iters - 1):
+        comb = comb / (comb.sum(-1, keepdim=True) + hc_eps)
+        comb = comb / (comb.sum(-2, keepdim=True) + hc_eps)
+    mix = pre_mix.float() if pre_mix is not None else pre
+    y = (mix.unsqueeze(-1) * x_float).sum(-2).to(x.dtype)
+    return y, post, comb, pre
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
@@ -955,7 +990,60 @@ class DeepseekV41DecoderLayer(nn.Module):
             entry[1].copy_(self._pad_hc_fn(source, dim, pad))
             entry[2] = source.data_ptr()
 
+    # A6 cannot run the in-tree operator: on this CANN the packaged build answers
+    # ``aclnnHcPre ... not in libopapi.so``, and its premix branch never produced a
+    # usable ``rstd`` on a 1:1 part (``pre`` stayed at ``sigmoid(base)`` while ``y``
+    # was already correct). The delivered package's ``mhc_pre_sinkhorn`` runs the
+    # same aclnn kernels V4 already uses on A6, but it only accepts a 4096/7168-wide
+    # mixed projection (``EZ1008`` otherwise), it rejects ``pre_mix`` (``EZ1001``:
+    # premix is A2/A3 only) and it rejects fewer than 20 Sinkhorn rounds.
+    _HC_PRE_DELIVERED_WIDTHS = (4096, 7168)
+
+    def _hc_pre_delivered(self, x, hc_fn, hc_scale, hc_base, pre_mix):
+        n = self.hc_mult
+        dim = x.shape[-1]
+        target = next((width for width in self._HC_PRE_DELIVERED_WIDTHS if width >= dim), None)
+        if target is None:
+            return _hc_pre_torch(
+                x, hc_fn, hc_scale, hc_base, pre_mix, n, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps
+            )
+        pad = target - dim
+        x_pad = F.pad(x, (0, pad)) if pad else x
+        # The operator takes its RMS over the width it is handed, so the padded
+        # width widens the denominator; the folded weight carries the reciprocal
+        # (measured: ``pre`` 5.2e-06 off the reference with the fold, 4.9e-03 without).
+        weight = self._padded_hc_fn(hc_fn, dim, pad) if pad else hc_fn
+        # The operator rejects ``numIters`` below 20 while the checkpoint asks for 3,
+        # so its ``comb`` is the 20-round fixed point; whether that is interchangeable
+        # with the 3-round one is still under accuracy test.
+        iters = max(int(self.hc_sinkhorn_iters), 20)
+        try:
+            out = delivered_op("mhc_pre_sinkhorn")(
+                x_pad, weight, hc_scale, hc_base, n, iters, self.hc_eps, self.norm_eps, True
+            )
+        except Exception as exc:  # noqa: BLE001 - a missing package must not kill decode
+            logger.warning_once(
+                "mhc_pre_sinkhorn is unavailable (%s: %s); hc_pre falls back to the torch reference.",
+                type(exc).__name__,
+                exc,
+            )
+            return _hc_pre_torch(
+                x, hc_fn, hc_scale, hc_base, pre_mix, n, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps
+            )
+        # ``outFlag=True`` returns (y, post, h_res[..., n*n], h_pre, ...) on A6.
+        post, comb, pre = out[1], out[2].reshape(-1, n, n), out[3]
+        if pre_mix is None:
+            y = out[0][..., :dim] if pad else out[0]
+        else:
+            # The operator collapses with its own ``pre``, but V4.1 collapses with the
+            # layer-to-layer ``pre_mix`` handoff, so ``y`` is built here: ``hc_mult``
+            # weighted adds, no matmul, and the padded columns only ever add zeros.
+            y = self.hc_collapse(x, pre_mix)
+        return y, post, comb, pre
+
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
+        if self.hc_pre_width_alignment > 1:
+            return self._hc_pre_delivered(x, hc_fn, hc_scale, hc_base, pre_mix)
         align = self.hc_pre_width_alignment
         pad = (-x.shape[-1]) % align if align > 1 else 0
         if pad:
