@@ -1402,8 +1402,15 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         if replay_visible_lens is not None:
             req.ori_topk_length = replay_visible_lens
         req.ori_mask_mode = 0 if noncausal else 4
-        req.ori_win_left = max(0, window_size - 1)
-        req.ori_win_right = 0
+        # 交付算子（cann_ops_transformer 9.3）契约：ori_mask_mode != 4 时窗口必须是 -1/-1，
+        # 否则 aclnnSparseFlashMla 报 Invalid_Argument(EZ0027)。band 模式的可见宽度已经由
+        # ori_topk_length（逐 token 长度）表达，这里不能再带标量窗口。
+        if noncausal:
+            req.ori_win_left = -1
+            req.ori_win_right = -1
+        else:
+            req.ori_win_left = max(0, window_size - 1)
+            req.ori_win_right = 0
         return max_ori_seq_len
 
 
