@@ -37,8 +37,8 @@ class TestA6SFABuild(unittest.TestCase):
             )
             return subprocess.run([cmake, "-P", str(path)], capture_output=True, text=True, timeout=30)
 
-    def test_a6_skips_host_registration_at_both_entries(self):
-        for units in ["ascend960dt", "ascend960pr", "ascend960dt;ascend960pr"]:
+    def test_a6_pr_skips_host_registration_at_both_entries(self):
+        for units in ["ascend960pr"]:
             for entry in ["CMakeLists.txt", "op_host/CMakeLists.txt"]:
                 with self.subTest(units=units, entry=entry):
                     result = self.run_entry(units, entry)
@@ -46,8 +46,8 @@ class TestA6SFABuild(unittest.TestCase):
                     self.assertNotIn("SELECTED:", result.stdout)
                     self.assertNotIn("REGISTERED:", result.stdout)
 
-    def test_other_socs_keep_host_registration(self):
-        for units in ["ascend950", "ascend910b", "ascend910_93"]:
+    def test_a6_dt_and_other_socs_keep_host_registration(self):
+        for units in ["ascend960dt", "ascend950", "ascend910b", "ascend910_93"]:
             for entry in ["CMakeLists.txt", "op_host/CMakeLists.txt"]:
                 with self.subTest(units=units, entry=entry):
                     result = self.run_entry(units, entry)
@@ -56,11 +56,12 @@ class TestA6SFABuild(unittest.TestCase):
                     self.assertIn(expected, result.stdout)
 
     def test_mixed_soc_packages_require_separate_builds(self):
-        for entry in ["CMakeLists.txt", "op_host/CMakeLists.txt"]:
-            with self.subTest(entry=entry):
-                result = self.run_entry("ascend950;ascend960dt", entry)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("separate custom-OPP packages", result.stderr)
+        for units in ["ascend950;ascend960dt", "ascend960dt;ascend960pr", "ascend950;ascend960pr"]:
+            for entry in ["CMakeLists.txt", "op_host/CMakeLists.txt"]:
+                with self.subTest(units=units, entry=entry):
+                    result = self.run_entry(units, entry)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("separate custom-OPP packages", result.stderr)
 
 
 if __name__ == "__main__":

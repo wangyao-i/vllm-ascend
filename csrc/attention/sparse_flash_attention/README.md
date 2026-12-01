@@ -4,6 +4,7 @@
 
 |产品      | 是否支持 |
 |:----------------------------|:-----------:|
+|<term>Ascend 960DT</term>|      √     |
 |<term>Ascend 950PR&950DT 系列产品</term>|      √     |
 |<term>Atlas A3 系列产品</term>|      √     |
 |<term>Atlas A2 系列产品</term>|      √     |
@@ -11,24 +12,15 @@
 |<term>Atlas 推理系列产品</term>|      ×     |
 |<term>Atlas 训练系列产品</term>|      ×     |
 
-## Ascend 960DT 的 CANN 9.3 算子补丁
+## Ascend 960DT 自定义算子
 
-Ascend 960DT 调用 CANN 的 `aclnnSparseFlashAttention`。在 `TND` 布局下，最后一个累计 Q 长度之后的行用于补齐。`cann-9.3-tnd-padding.patch` 使 A6 的向量核只对这段 attention 输出写零，保留原有的全量初始化条件。
+构建本分支的 Ascend 960DT custom OPP 时，`csrc/build_aclnn.sh` 会将本目录的 arch35 SparseFlashAttention 编入 `custom_transformer`。更新部署时，需要重新构建自定义算子包和配套的 vllm-ascend wheel。服务通过 `torch.ops._C_ascend.npu_sparse_flash_attention` 调用该包中的实现。
 
-在与已安装 CANN 算子匹配的 ops-transformer 源码目录，设置 `VLLM_ASCEND_SRC` 为本仓库的绝对路径，然后构建独立算子包。补丁以 `75b6beb460eb32644a6c87fa5f9d76b756d17b4d` 为基线。
+在满足 BF16、64 个 query heads、单 KV head、paged128 和 topk2048 等条件的 decode 中，算子按物理 Q 选择启动核数，按有效 Q 分配 KV tile。物理 Q 为 1–16 时支持四路拆分。完整行直接输出，跨核分片以 FP32 合并。
 
-```sh
-patch_file="$VLLM_ASCEND_SRC/csrc/attention/sparse_flash_attention/cann-9.3-tnd-padding.patch"
-git apply --check "$patch_file"
-git apply "$patch_file"
-bash build.sh --pkg --ops=sparse_flash_attention --soc=ascend960dt --vendor_name=a6_sfa_tail
-```
-
-将算子包解到独立目录，令 `SFA_PACKAGE_DIR` 指向含 `packages/` 的解包根目录。在已加载 CANN 环境的终端进入本仓库运行回归。用例同时检查普通调用和向预填 NaN 的输出重放 NPU 图。
+TND 输出尾部保留 padding 清零。安装当前构建后，可用以下命令验证普通调用与 NPU 图回放：
 
 ```sh
-vendor="$SFA_PACKAGE_DIR/packages/vendors/a6_sfa_tail_transformer"
-export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 pytest tests/e2e/nightly/single_node/ops/singlecard_ops/test_sparse_flash_attention.py -k tnd_output_padding
 ```
 
