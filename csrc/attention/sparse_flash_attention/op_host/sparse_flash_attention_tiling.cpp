@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "../op_kernel/sparse_flash_attention_decode_policy.h"
 #include <map>
 #include <vector>
 #include <numeric>
@@ -247,6 +248,21 @@ ge::graphStatus SFAMlaTiling::GetPlatformInfo()
     return ge::GRAPH_SUCCESS;
 }
 
+static bool IsBalancedDecodeTemplate(const SFATilingInfo& info, uint32_t aicNum)
+{
+    using namespace SFABalancedDecode;
+    return info.isA6 && aicNum == CORES && info.s1Size > 0 &&
+           info.gSize == HEADS && info.sparseBlockCount == INDEX_COUNT &&
+           info.qLayout == SFALayout::TND && info.kvLayout == SFALayout::PA_BSND &&
+           info.inputQType == ge::DT_BF16 && info.inputKvType == ge::DT_BF16 &&
+           info.n2Size == 1 && info.qkHeadDim == HEAD_DIM &&
+           info.vHeadDim == HEAD_DIM && info.ropeHeadDim == 64 &&
+           info.blockSize == TILE_ROWS && info.sparseBlockSize == 1 &&
+           info.sparseMode == 3 && info.actualQSeqLenFlag && info.actualSeqLenFlag &&
+           !info.returnSoftmaxLse &&
+           info.maxBlockNumPerBatch >= INDEX_COUNT / TILE_ROWS;
+}
+
 void SFAMlaTiling::GenTilingKey()
 {
     uint32_t inputQType = static_cast<uint32_t>(sfaInfo_->inputQType);
@@ -260,7 +276,8 @@ void SFAMlaTiling::GenTilingKey()
     }
 
     tilingKey_ = GET_TPL_TILING_KEY(0U, pageAttention, layoutQuery, layoutKV,
-        perfMode_ == SFAPerfMode::V_TEMPLATE_MODE, static_cast<uint32_t>(sfaInfo_->gSize > 64)); // N1 > 128时核间切G
+        (IsBalancedDecodeTemplate(*sfaInfo_, aicNum_) ? A6_DECODE_TEMPLATE :
+         static_cast<uint32_t>(perfMode_ == SFAPerfMode::V_TEMPLATE_MODE)), static_cast<uint32_t>(sfaInfo_->gSize > 64)); // N1 > 128时核间切G
 
     OP_LOGI(sfaInfo_->opName, "SFA tilingKey_: %lu.", tilingKey_);
 }
@@ -341,7 +358,8 @@ void SFAMlaTiling::SplitBalanced()
     tilingData_.innerSplitParams.set_mBaseSize(innerSplitParams.s1GBaseSize);
     tilingData_.innerSplitParams.set_s2BaseSize(innerSplitParams.s2BaseSize);
 
-    usedCoreNum_ = aicNum_;
+    usedCoreNum_ = IsBalancedDecodeTemplate(*sfaInfo_, aicNum_) ?
+        SFABalancedDecode::LaunchCores(sfaInfo_->s1Size) : aicNum_;
 }
 
 void SFAMlaTiling::Split()
@@ -431,7 +449,8 @@ void SFAMlaTiling::CalcFDWorkSpace(const uint32_t actCoreNum)
 void SFAMlaTiling::GetWorkspaceSize()
 {
     uint32_t actCoreNum = coreNum_;
-    if (sfaInfo_->isA5) {
+    // A6 runs the arch35 kernel, so it needs the arch35 workspace layout.
+    if (sfaInfo_->isA5 || sfaInfo_->isA6) {
         workspaceSize_ = libapiSize_;
         constexpr uint32_t TRIPLE_BUFFER_NUM = 3;
         constexpr uint32_t S2_BASE_SIZE = 128;            // S2轴基本块大小
@@ -465,9 +484,10 @@ void SFAMlaTiling::GetWorkspaceSize()
         workspaceSize_ += preLoadNum * mBaseSize_ * actCoreNum * nUpdateElemSize;
         workspaceSize_ += preLoadNum * mBaseSize_ * actCoreNum * softmaxSumElemSize;
         // topk BlkSize == 1场景, 需要额外空间缓存离散聚合的值
-        // kvMergeGm_ is sized for the maximal rope=64 form so its stride
-        // matches the kernel-side 512*576 layout. With rope=0 the rope segment
-        // stays unused; the stride is unchanged so host and kernel agree.
+        // Budget the maximal rope=64 form. The kernel keeps the 576-wide
+        // region even for NoPE (the probability tile reuses the rope columns),
+        // but packs only the 512-wide V rows inside it, so this capacity is
+        // sufficient for both variants.
         //              bufNum  s2Base   D   dRope  sizeOf(half)
         // 4:bufNum  512:s2Base  512:D  64:dRope  2:sizeOf(half)
         workspaceSize_ += 4 * 512 * (512 + 64) * 2 * actCoreNum;
@@ -475,6 +495,9 @@ void SFAMlaTiling::GetWorkspaceSize()
         workspaceSize_ += 4 * 128 * 4 * (2 * actCoreNum); // 4:缓存有效mte2 size的长度 128:份数  4:512B对齐的长度  2:aiv核数
     }
 
+    if (IsBalancedDecodeTemplate(*sfaInfo_, aicNum_)) {
+        workspaceSize_ += SFABalancedDecode::WorkspaceBytes(sfaInfo_->s1Size);
+    }
     CalcFDWorkSpace(actCoreNum);
 }
 
@@ -482,7 +505,9 @@ void SFAMlaTiling::CalcBlockDim()
 {
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(sfaInfo_->platformInfo);
     auto aicNum = usedCoreNum_;
-    auto aivNum = 2 * usedCoreNum_;
+    // A6 pairs one AIV with one AIC; asking for 2 * usedCoreNum AIVs makes the
+    // runtime launch only half of them and the AICs wait forever.
+    auto aivNum = (sfaInfo_->isA6 ? 1U : 2U) * usedCoreNum_;
 
     blockDim_ = ascendcPlatform.CalcTschBlockDim(aivNum, aicNum, aivNum);
     OP_LOGI(sfaInfo_->opName, "SFA block dim: %u aiv Num: %u aic Num: %u.", blockDim_, aivNum, aicNum);
@@ -1380,7 +1405,7 @@ ge::graphStatus SFATilingCheck::CheckFeatureMlaNoQuantShape() const
             return ge::GRAPH_FAILED);
     } else {
         OP_CHECK_IF(ropeHeadDim_ != 0 && ropeHeadDim_ != 64,
-            OP_LOGE(opName_, "rope_head_dim should be 0 or 64 for A2/A3, but got %u", ropeHeadDim_),
+            OP_LOGE(opName_, "rope_head_dim should be 0 or 64 for A2/A3/A6, but got %u", ropeHeadDim_),
             return ge::GRAPH_FAILED);
     }
     return ge::GRAPH_SUCCESS;
@@ -1458,6 +1483,7 @@ void SFATilingCheck::Init()
     opParamInfo_ = sfaInfo_.opParamInfo;
     npuArch_ = sfaInfo_.npuArch;
     isA5_ = sfaInfo_.isA5;
+    isA6_ = sfaInfo_.isA6;
 
     bSize_ = sfaInfo_.bSize;
     n1Size_ = sfaInfo_.n1Size;
@@ -1646,8 +1672,10 @@ ge::graphStatus SFAInfoParser::GetNpuInfo()
 
     npuArch_ = ascendcPlatform.GetCurNpuArch();
     isA5_ = (npuArch_ == NpuArch::DAV_3510);
-    // A6-ASC-FUSION: A6 is NpuArch::DAV_9201, original whitelist only had 2201/3510.
-    if (npuArch_ != NpuArch::DAV_2201 && npuArch_ != NpuArch::DAV_3510 && npuArch_ != NpuArch::DAV_9201) {
+    // A6-ASC-FUSION: A6 is NpuArch::DAV_9201 (DT) / DAV_9202 (PR).
+    isA6_ = (npuArch_ == NpuArch::DAV_9201 || npuArch_ == NpuArch::DAV_9202);
+    if (npuArch_ != NpuArch::DAV_2201 && npuArch_ != NpuArch::DAV_3510 &&
+        npuArch_ != NpuArch::DAV_9201 && npuArch_ != NpuArch::DAV_9202) {
         OPS_REPORT_VECTOR_INNER_ERR(opName_, "Npu Arch Version[%d] is not support.", static_cast<int32_t>(npuArch_));
         return GRAPH_FAILED;
     }
@@ -2004,6 +2032,7 @@ void SFAInfoParser::GenerateInfo(SFATilingInfo &sfaInfo)
     sfaInfo.opParamInfo = opParamInfo_;
     sfaInfo.npuArch = npuArch_;
     sfaInfo.isA5 = isA5_;
+    sfaInfo.isA6 = isA6_;
 
     sfaInfo.bSize = bSize_;
     sfaInfo.n1Size = n1Size_;

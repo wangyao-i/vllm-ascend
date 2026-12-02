@@ -63,10 +63,11 @@ __aicore__ inline constexpr GmFormat GetQueryGmFormat()
 TEMPLATES_DEF
 class SFAMatmulService {
 public:
+    __aicore__ inline void UninitLocalBuffer();
     /* =================编译期常量的基本块信息================= */
     static constexpr uint32_t s1BaseSize = 64;
     static constexpr uint32_t s2BaseSize = 128;
-    static constexpr uint32_t dBaseSize = 576;
+    static constexpr uint32_t dBaseSize = NO_ROPE ? 512 : 576;
     static constexpr uint32_t dBaseMatmulSize = 128;
 
     __aicore__ inline SFAMatmulService() {};
@@ -137,7 +138,9 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAMatmulService<TEMPLATE_ARGS>:
     if ASCEND_IS_AIC {
         tPipe = pipe;
         this->queryGm.gmTensor.SetGlobalBuffer((__gm__ Q_T *)query);
-        this->queryRopeGm.gmTensor.SetGlobalBuffer((__gm__ Q_T *)queryRope);
+        if constexpr (!NO_ROPE) {
+            this->queryRopeGm.gmTensor.SetGlobalBuffer((__gm__ Q_T *)queryRope);
+        }
         InitLocalBuffer(l1BuffMgr);
     }
 }
@@ -182,15 +185,19 @@ SFAMatmulService<TEMPLATE_ARGS>::InitGmTensor(__gm__ uint8_t *actualSeqLengthsQ,
     if constexpr (LAYOUT_T == SFA_LAYOUT::BSND) {
         this->queryGm.offsetCalculator.Init(constInfo.bSize, constInfo.n2Size, constInfo.gSize,
             constInfo.s1Size, constInfo.dSize);
-        this->queryRopeGm.offsetCalculator.Init(constInfo.bSize, constInfo.n2Size, constInfo.gSize,
-            constInfo.s1Size, constInfo.dSizeRope);
+        if constexpr (!NO_ROPE) {
+            this->queryRopeGm.offsetCalculator.Init(constInfo.bSize, constInfo.n2Size, constInfo.gSize,
+                constInfo.s1Size, constInfo.dSizeRope);
+        }
     } else {  // SFA_LAYOUT::TND
         GlobalTensor<int32_t> actualSeqQLen;
         actualSeqQLen.SetGlobalBuffer((__gm__ int32_t *)actualSeqLengthsQ);
         this->queryGm.offsetCalculator.Init(constInfo.n2Size, constInfo.gSize, constInfo.dSize,
             actualSeqQLen, constInfo.actualSeqLenSize);
-        this->queryRopeGm.offsetCalculator.Init(constInfo.n2Size, constInfo.gSize, constInfo.dSizeRope,
-            actualSeqQLen, constInfo.actualSeqLenSize);
+        if constexpr (!NO_ROPE) {
+            this->queryRopeGm.offsetCalculator.Init(constInfo.n2Size, constInfo.gSize, constInfo.dSizeRope,
+                actualSeqQLen, constInfo.actualSeqLenSize);
+        }
     }
 }
 
@@ -218,6 +225,8 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAMatmulService<TEMPLATE_ARGS>:
     Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm, RunInfo &runInfo,
     ConstInfo &constInfo)
 {
+    const uint32_t cubeRows = (AIV_PER_AIC == 1 && !IS_SPLIT_G && constInfo.gSize == 64) ?
+        runInfo.fullMRealSize : runInfo.mRealSize;
     Buffer<BufferType::L1> inputLeftBuf;
     // 左矩阵复用，S2的第一次循环加载左矩阵
     // 加载左矩阵到L1, 全载
@@ -228,13 +237,15 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAMatmulService<TEMPLATE_ARGS>:
         uint32_t s1Coord = runInfo.s1oIdx * runInfo.qSNumInOneBlock;
         uint64_t queryGmOffset = this->queryGm.offsetCalculator.GetOffset(runInfo.boIdx, runInfo.n2oIdx,
             runInfo.goIdx, s1Coord, 0);
-        uint64_t queryRopeGmOffset = this->queryRopeGm.offsetCalculator.GetOffset(runInfo.boIdx, runInfo.n2oIdx,
-            runInfo.goIdx, s1Coord, 0);
         CopyToL1Nd2Nz<Q_T>(inputLeftTensor, this->queryGm.gmTensor[queryGmOffset],
-            runInfo.mRealSize, 512, 512); // 64 constInfo.dSize constInfo.mm1Ka
-        CopyToL1Nd2Nz<Q_T>(inputLeftTensor[Align16Func(runInfo.mRealSize) * 512],
-            this->queryRopeGm.gmTensor[queryRopeGmOffset], runInfo.mRealSize,
-            64, 64); // constInfo.dSize constInfo.mm1Ka
+            cubeRows, 512, 512); // 64 constInfo.dSize constInfo.mm1Ka
+        if constexpr (!NO_ROPE) {
+            uint64_t queryRopeGmOffset = this->queryRopeGm.offsetCalculator.GetOffset(runInfo.boIdx, runInfo.n2oIdx,
+                runInfo.goIdx, s1Coord, 0);
+            CopyToL1Nd2Nz<Q_T>(inputLeftTensor[Align16Func(cubeRows) * 512],
+                this->queryRopeGm.gmTensor[queryRopeGmOffset], cubeRows,
+                64, 64); // constInfo.dSize constInfo.mm1Ka
+        }
         inputLeftBuf.Set<HardEvent::MTE2_MTE1>(); // 通知
     } else { // 非S2的第一次循环直接复用Q
         inputLeftBuf = l1QBuffers.GetPre();
@@ -242,20 +253,27 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAMatmulService<TEMPLATE_ARGS>:
         inputLeftBuf.Set<HardEvent::MTE2_MTE1>(); // 通知
     }
  
-    inputRightBuf.WaitCrossCore();
-    SetFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[runInfo.taskIdMod3]);
-    WaitFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[runInfo.taskIdMod3]);
-    LocalTensor<Q_T> dst = inputRightBuf.GetTensor<Q_T>();
-    v0ResGm.WaitCrossCore();
-    GlobalTensor<Q_T> v0ResGmTensor = v0ResGm.template GetTensor<Q_T>();
-    CopyToL1Nd2Nz<Q_T>(dst, v0ResGmTensor, runInfo.s2RealSize, 576, 576);
-    SetFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
-    WaitFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
+    if constexpr (AIV_PER_AIC == 2) {
+        inputRightBuf.WaitCrossCore();
+    }
+    if (runInfo.kvInL1) {
+        inputRightBuf.WaitCrossCore();
+    } else {
+        SetFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[runInfo.taskIdMod3]);
+        WaitFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[runInfo.taskIdMod3]);
+        LocalTensor<Q_T> dst = inputRightBuf.GetTensor<Q_T>();
+        v0ResGm.WaitCrossCore();
+        GlobalTensor<Q_T> v0ResGmTensor = v0ResGm.template GetTensor<Q_T>();
+        constexpr uint32_t kvTileDim = NO_ROPE ? 512 : 576;
+        CopyToL1Nd2Nz<Q_T>(dst, v0ResGmTensor, runInfo.s2RealSize, kvTileDim, kvTileDim);
+        SetFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
+        WaitFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
+    }
 
     inputLeftBuf.Wait<HardEvent::MTE2_MTE1>(); // 等待L1A
     Buffer<BufferType::L0C> mm1ResL0C = mmL0CBuffers.Get();
     mm1ResL0C.Wait<HardEvent::FIX_M>(); // 占用
-    MMParam param = {static_cast<uint32_t>(runInfo.mRealSize),     // singleM
+    MMParam param = {static_cast<uint32_t>(cubeRows),     // singleM
                      static_cast<uint32_t>(runInfo.s2RealSize),  // singleN
                      static_cast<uint32_t>(constInfo.dSizeNope + constInfo.dSizeRope),   // singleK
                      0,    // isLeftTranspose
@@ -278,12 +296,14 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAMatmulService<TEMPLATE_ARGS>:
     // L0C上的bmm1结果矩阵N方向的size大小; 同mmadParams.n; 为什么要8个元素对齐(32B对齐) // 128
     fixpipeParams.nSize = Align8Func(runInfo.s2RealSize);
     // 有效数据不足16行，只需要输出部分行即可; L0C上的bmm1结果矩阵M方向的size大小(必须为偶数) // 128
-    fixpipeParams.mSize = Align2Func(runInfo.mRealSize);
+    fixpipeParams.mSize = Align2Func(cubeRows);
     // L0C上bmm1结果相邻连续数据片段间隔(前面一个数据块的头与后面数据块的头的间隔), 单位为16*sizeof(T)
     fixpipeParams.srcStride = Align16Func(fixpipeParams.mSize);
     // mmResUb上两行之间的间隔，单位：element。 // 128:根据比对dump文件得到, ND方案(S1*S2)时脏数据用mask剔除
     fixpipeParams.dstStride = s2BaseSize;
-    fixpipeParams.dualDstCtl = 1; // 双目标模式，按M维度拆分，M / 2 * N写入每个UB, M必须为2的倍数
+    // 双目标模式：AIC一次Fixpipe把M/2行分别写入两个AIV的UB（1:2）。
+    // A6 1:1只有本核一个AIV，必须整块写入本核UB。
+    fixpipeParams.dualDstCtl = (AIV_PER_AIC == 2) ? 1 : 0;
     fixpipeParams.params.ndNum = 1;
     fixpipeParams.params.srcNdStride = 0;
     fixpipeParams.params.dstNdStride = 0;
@@ -311,13 +331,21 @@ __aicore__ inline void SFAMatmulService<TEMPLATE_ARGS>::IterateBmm2SFA(
                      0,    // isLeftTranspose
                      0     // isRightTranspose
                      };
-    MatmulN<Q_T, Q_T, T, s1BaseSize, s2BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
-        inputRightBuf.GetTensor<Q_T>(s2BaseSize * constInfo.dSizeNope), // 左矩阵P 来自rope位置
-        inputRightBuf.GetTensor<Q_T>(), // 右矩阵V nope
-        mmL0ABuffers,
-        mmL0BBuffers,
-        mm2ResL0C.GetTensor<T>(),
-        param);
+    // Each A6 pass writes a compact P tile at the start of this L1 slot.
+    // MatmulN derives its source stride from runInfo.mRealSize.
+    const uint64_t pTileBase = static_cast<uint64_t>(s2BaseSize) * static_cast<uint64_t>(constInfo.dSizeNope);
+    const uint32_t passes = (AIV_PER_AIC == 1 && !IS_SPLIT_G && constInfo.gSize == 64) ? 2 : 1;
+    const uint32_t pPitch = (s1BaseSize / 2) * s2BaseSize;
+    const uint32_t outputPitch = (s1BaseSize / 2) * constInfo.dSizeNope;
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        MatmulN<Q_T, Q_T, T, s1BaseSize, s2BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
+            inputRightBuf.GetTensor<Q_T>(pTileBase + pass * pPitch), // 左矩阵P 来自rope位置
+            inputRightBuf.GetTensor<Q_T>(), // 右矩阵V nope
+            mmL0ABuffers,
+            mmL0BBuffers,
+            mm2ResL0C.GetTensor<T>(pass * outputPitch),
+            param);
+    }
 
     inputRightBuf.SetCrossCore();   // bmm2才释放KV，在这里释放
 
@@ -330,20 +358,42 @@ __aicore__ inline void SFAMatmulService<TEMPLATE_ARGS>::IterateBmm2SFA(
     fixpipeParams.mSize = Align2Func(runInfo.mRealSize);        // 有效数据不足16行，只需要输出部分行即可; L0C上的bmm1结果矩阵M方向的size大小;
     fixpipeParams.srcStride = Align16Func(fixpipeParams.mSize); // L0C上bmm1结果相邻连续数据片段间隔（前面一个数据块的头与后面数据块的头的间隔）
     fixpipeParams.dstStride = Align16Func(constInfo.dSizeNope);
-    fixpipeParams.dualDstCtl = 1;
+    fixpipeParams.dualDstCtl = (AIV_PER_AIC == 2) ? 1 : 0;
     fixpipeParams.params.ndNum = 1;
     fixpipeParams.params.srcNdStride = 0;
     fixpipeParams.params.dstNdStride = 0;
-    Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf.template GetTensor<T>(),
-        mm2ResL0C.GetTensor<T>(), fixpipeParams); // 将matmul结果从L0C搬运到UB
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf.template GetTensor<T>(pass * outputPitch),
+            mm2ResL0C.GetTensor<T>(pass * outputPitch), fixpipeParams);
+    }
     mm2ResL0C.Set<HardEvent::FIX_M>(); // 释放
 
     outputBuf.SetCrossCore();
 }
 
+TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAMatmulService<TEMPLATE_ARGS>::UninitLocalBuffer()
+{
+    if ASCEND_IS_AIC {
+        l1QBuffers.Get().UnInit();
+        mmL0ABuffers.GetPre().UnInit();
+        mmL0ABuffers.Get().UnInit();
+        mmL0BBuffers.GetPre().UnInit();
+        mmL0BBuffers.Get().UnInit();
+        mmL0CBuffers.GetPre().UnInit();
+        mmL0CBuffers.Get().UnInit();
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE1>(mte1ToMte2Id[0]);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE1>(mte1ToMte2Id[1]);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE1>(mte1ToMte2Id[2]);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE1_MTE2>(mte2ToMte1Id[0]);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE1_MTE2>(mte2ToMte1Id[1]);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE1_MTE2>(mte2ToMte1Id[2]);
+    }
+}
+
 TEMPLATES_DEF
 class SFAMatmulServiceDummy {
 public:
+    __aicore__ inline void UninitLocalBuffer() {}
     __aicore__ inline SFAMatmulServiceDummy() {};
     __aicore__ inline void InitCubeBlock(TPipe *pipe,
         BufferManager<BufferType::L1> &l1BuffMgr, __gm__ uint8_t *query, __gm__ uint8_t *queryRope) {}

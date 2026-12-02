@@ -222,7 +222,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     SOC_ARG="ascend950"
 elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
     log "matched SOC branch: ascend960"
-    # A6 uses SDK SparseFlashAttention; avoid a competing registration.
     # dependency: catlass
     setup_catlass_dependency
 
@@ -253,10 +252,13 @@ elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
         "k2q_csr"
     )
 
-    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="${SOC_VERSION%%_*}"
     SOC_ARG="${SOC_ARG,,}"
     [[ "$SOC_ARG" =~ ^ascend960(dt|pr)$ ]] || SOC_ARG="ascend960dt"
+    if [[ "$SOC_ARG" == "ascend960dt" ]]; then
+        CUSTOM_OPS_ARRAY+=("sparse_flash_attention")
+    fi
+    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
 else
     # others
     # currently, no custom aclnn ops for other series
