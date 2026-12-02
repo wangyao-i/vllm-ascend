@@ -1709,8 +1709,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     cmp_ratio=1,
                     ori_mask_mode=0 if dspark_swa_indices is not None else 4,
                     cmp_mask_mode=3,
-                    ori_win_left=ori_win_left,
-                    ori_win_right=ori_win_right,
+                    # A6 契约：ori_mask_mode != 4 时 ori_win_left/right 必须为 -1
+                    # （窗口已由 dspark_swa_indices 表达），否则 aclnnSparseFlashMla 报 EZ0027。
+                    ori_win_left=(-1 if dspark_swa_indices is not None else ori_win_left),
+                    ori_win_right=(-1 if dspark_swa_indices is not None else ori_win_right),
                     layout_q="TND",
                     layout_kv=_dsa_layout_kv(self.vllm_config),
                     has_ori_kv=True,
@@ -1873,8 +1875,9 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 cmp_ratio=cmp_ratio,
                 ori_mask_mode=0 if dspark_swa else 4,
                 cmp_mask_mode=3,  # 3:causal
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
+                # A6 契约：ori_mask_mode != 4 时窗口参数必须为 -1（此路径用 dspark_swa indices）。
+                ori_win_left=(-1 if dspark_swa else ori_win_left),
+                ori_win_right=(-1 if dspark_swa else ori_win_right),
                 layout_q="TND",
                 layout_kv=_dsa_layout_kv(self.vllm_config),
                 has_ori_kv=True,
