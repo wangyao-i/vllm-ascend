@@ -490,6 +490,13 @@ class NPUWorker(WorkerBase):
         self.cache_config.num_gpu_blocks = num_gpu_blocks
         self.cache_config.num_cpu_blocks = num_cpu_blocks
 
+    def _configure_op_early_start(self) -> None:
+        enabled = get_ascend_config().enable_op_early_start
+        if enabled is None and get_current_hardware_profile().supports(HardwareCapability.DISABLE_OP_EARLY_START):
+            enabled = False
+        if enabled is not None:
+            torch.npu.set_op_early_start(int(enabled))
+
     def _init_device(self):
         # vLLM v0.24.0 (PR #45026) removed automatic per-process device
         # isolation for DP workers. Mirror gpu_worker.py::init_device:
@@ -540,10 +547,7 @@ class NPUWorker(WorkerBase):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
-        # The A6 profile disables the operator early-start window to keep
-        # per-operator timings clean; the profile is the only switch.
-        if get_current_hardware_profile().supports(HardwareCapability.DISABLE_OP_EARLY_START):
-            torch.npu.set_op_early_start(0)
+        self._configure_op_early_start()
 
         if enable_custom_op():
             register_device_print()
