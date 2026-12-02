@@ -1,0 +1,14 @@
+pr: 73
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in A6 (Ascend960DT) fp8 packed KV cache for DeepSeek-V4.1 that
+      pages the window and compressed cache planes as the same 608-byte token
+      layout, enabled with V41_A6_FP8=1.
+    model: deepseek-v4.1
+    hardware: [A6]
+  - category: config
+    text: >-
+      Added the V41_A6_FP8 switch (default 0) and the V41_ROPE_HEAD_DIM override
+      (default 64) for the A6 fp8 packed page; both default to the existing
+      behaviour.
