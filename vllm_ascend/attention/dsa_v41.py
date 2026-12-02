@@ -331,12 +331,19 @@ def _sk_cache_store_supported() -> bool:
     The kernel library is built for one SoC family, so a stack without the
     contract has no kernel for it and the call fails instead of falling back.
     """
+    import os
+
+    if os.environ.get("V41_A6_FP8") == "1":
+        # A6: the A5-built SK kernel rejects the packed fp8 index-cache store
+        # (aclnnInplaceCopy 561103). Fall back to the stride-aware Triton writer
+        # that the V4 cache path already runs on this stack.
+        return False
     return get_current_hardware_profile().supports(HardwareCapability.SCATTER_ND_CACHE_STORE)
 
 
 # Cache dtypes whose rows are raw bytes. Both stores below copy them unchanged,
 # and aclnnScatterNdUpdateSk has no DT_UINT8 build.
-_BYTE_CACHE_DTYPES = (torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2)
+_BYTE_CACHE_DTYPES = (torch.uint8, torch.int8, torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def scatter_cache_sk(
@@ -352,11 +359,18 @@ def scatter_cache_sk(
     builder's ``[-1, -1]`` coordinates as skipped rows, matching V4.
     """
     indices = slot_mapping[: values.shape[0]]
-    updates = values.to(cache.dtype).contiguous()
-    store = cache
-    if cache.dtype in _BYTE_CACHE_DTYPES:
+    if values.dtype in _BYTE_CACHE_DTYPES and cache.dtype in _BYTE_CACHE_DTYPES:
+        # Byte planes must be reinterpreted, never numerically cast: on A6 the
+        # float8_e4m3fn -> uint8 cast lowers to aclnnInplaceCopy and dies with
+        # 561103 (the fp8 index cache stores raw bytes).
         store = cache.view(torch.int8)
-        updates = updates.view(torch.int8)
+        updates = values.view(torch.int8).contiguous()
+    else:
+        updates = values.to(cache.dtype).contiguous()
+        store = cache
+        if cache.dtype in _BYTE_CACHE_DTYPES:
+            store = cache.view(torch.int8)
+            updates = updates.view(torch.int8)
     if not _sk_cache_store_supported():
         # No SK kernel on this stack: use the stride-aware Triton writer that
         # the DeepSeek-V4 cache path already runs here. A generic ACLNN
@@ -754,6 +768,8 @@ class AscendDSAV41Impl:
                 window_size=attn.window_size,
                 sinks=attn.attn_sink,
                 softmax_scale=attn.softmax_scale,
+                compress_ratio=self.role.compress_ratio,
+                index_topk=self.topology.index_topk,
             )
         has_compressed = self.role.compress_ratio in (1, 2)
         # SparseFlashMla only accepts cmp_ratio in [1, 128], where 1 means "no
@@ -917,6 +933,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        self._v41_a6_fp8 = bool(getattr(self._device_backend, "IS_A6_FP8", False))
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -1593,19 +1610,57 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     return
                 length_rows = self._a5_smla_length_rows[:metadata_tokens]
                 assert self._device_backend is not None
-                value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
-                    length_rows,
-                    length_rows,
-                    cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
-                    num_heads_q=64,
-                    num_heads_kv=1,
-                    head_dim=512,
-                    quant_mode=1,
-                    layout_q="TND",
-                    layout_kv="PA_BBND",
-                    has_ori_kv=True,
-                    has_cmp_kv=True,
-                )
+                if self._v41_a6_fp8:
+                    # A6 fp8 contract == the packaged operator's own names:
+                    # seqused_ori_kv / cmp_* / mask modes. This mirrors the
+                    # in-tree non-packed branch, which is the A6-shaped source of
+                    # truth, so the two paths cannot drift apart.
+                    has_compressed = operator_ratio in (1, 2)
+                    ori_kv_lens = req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens
+                    value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
+                        num_heads_q=n_local_heads,
+                        num_heads_kv=1,
+                        head_dim=head_dim,
+                        quant_mode=1,
+                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                        seqused_ori_kv=ori_kv_lens[: req.num_reqs].int().contiguous(),
+                        seqused_cmp_kv=(
+                            req.cache_seq_lens[: req.num_reqs].int().contiguous() if has_compressed else None
+                        ),
+                        cmp_residual_kv=req.cmp_residual if has_compressed else None,
+                        batch_size=req.num_reqs,
+                        max_seqlen_q=int(getattr(common, "max_query_len", 0)),
+                        max_seqlen_ori_kv=int(max_ori_seq_len),
+                        max_seqlen_cmp_kv=(req.max_cache_seq_len if has_compressed else 0),
+                        ori_topk=req.ori_sparse_indices.shape[-1] if req.ori_sparse_indices is not None else 0,
+                        ori_topk_length=req.ori_topk_length,
+                        cmp_topk=(index_topk if has_compressed else 0),
+                        cmp_ratio=operator_ratio,
+                        ori_mask_mode=req.ori_mask_mode,
+                        cmp_mask_mode=(3 if has_compressed else 0),
+                        ori_win_left=req.ori_win_left,
+                        ori_win_right=req.ori_win_right,
+                        layout_q="TND",
+                        layout_kv="PA_BBND",
+                        has_ori_kv=True,
+                        has_cmp_kv=has_compressed,
+                    )
+                else:
+                    value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
+                        length_rows,
+                        length_rows,
+                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                        num_heads_q=64,
+                        num_heads_kv=1,
+                        head_dim=512,
+                        quant_mode=1,
+                        layout_q="TND",
+                        layout_kv="PA_BBND",
+                        has_ori_kv=True,
+                        has_cmp_kv=True,
+                    )
+                if self._a5_smla_metadata.numel() != value.numel():
+                    self._a5_smla_metadata.resize_(value.numel())
                 self._a5_smla_metadata.copy_(value)
 
             req.smla_metadata = self._publish_task(
@@ -1652,6 +1707,8 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     has_cmp_kv=has_compressed,
                     metadata_size=get_current_hardware_profile().smla_metadata_size,
                 )
+                if self._smla_metadata.numel() != value.numel():
+                    self._smla_metadata.resize_(value.numel())
                 self._smla_metadata.copy_(value)
 
             req.smla_metadata = self._publish_task(
@@ -1746,6 +1803,10 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
                     )
+                    # The delivered metadata length follows the kernel tiling
+                    # (not the 1024-int32 A5 layout), so match it first.
+                    if self._qli_metadata.numel() != value.numel():
+                        self._qli_metadata.resize_(value.numel())
                     self._qli_metadata.copy_(value)
             elif DeviceOperator.get_dsa_lightning_indexer_op() is not None:
                 # The delivered quant_lightning_indexer kernel has its own
@@ -1795,6 +1856,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
+                    if self._qli_metadata.numel() != value.numel():
+                        self._qli_metadata.resize_(value.numel())
                     self._qli_metadata.copy_(value)
 
             req.qli_metadata = self._publish_task(

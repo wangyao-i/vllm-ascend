@@ -62,8 +62,22 @@ def indexer_fp8_cache_contract() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.POOL_KEY_INDEXER_FP8)
 
 
+def uses_v41_a6_fp8() -> bool:
+    """A6 608-byte fp8 KV pages (opt-in via V41_A6_FP8=1)."""
+    import os as _os
+
+    return _os.environ.get("V41_A6_FP8") == "1"
+
+
 def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
-    if uses_a5_packed_cache():
+    if uses_v41_a6_fp8():
+        if head_size != MLA_HEAD_DIM:
+            raise ValueError(f"A6 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
+        # [rope 128B | nope 448B fp8 | scale 7*bf16 = 14B | pad 18B] = 608 B/token
+        head_size += 96
+        dtype = torch.uint8
+        cache_dtype = "a6_fp8_bf16_scale"
+    elif uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
         # FP8 values followed by one BF16 scale per 32 values.
@@ -84,7 +98,16 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
 
 
 def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
-    if uses_a5_packed_cache():
+    if uses_v41_a6_fp8():
+        if head_size != MLA_HEAD_DIM:
+            raise ValueError(f"A6 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
+        # The compressed rows carry their own RoPE slice, so the long-cache page
+        # is the same 608-byte packed page as the window plane
+        # [rope 128B | nope 448B fp8 | scale 14B | pad 18B].
+        head_size += 96
+        dtype = torch.uint8
+        scale_dtype = torch.bfloat16
+    elif uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
         # Two FP4 values per byte, followed by one BF16 scale per 16 values.

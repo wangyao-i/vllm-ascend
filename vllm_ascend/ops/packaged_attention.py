@@ -19,12 +19,89 @@ from importlib import import_module
 import torch
 
 
+def _indexer_quant_mode() -> int:
+    try:
+        from vllm_ascend.device.device_op import DeviceOperator
+
+        return int(DeviceOperator.get_dsa_indexer_quant_mode())
+    except Exception:
+        return 1
+
+
+def _dsl_call(fn, /, **kwargs):
+    """Call a delivered DSL kernel by keyword, dropping params this build lacks.
+
+    The delivered package orders its leading parameters differently per build
+    (the metadata kernels start with the head geometry, not the seqlens), so a
+    positional call silently binds the wrong slots and then raises
+    "got multiple values for argument '...'".
+    """
+    import inspect
+
+    accepted = inspect.signature(fn).parameters
+    return fn(**{k: v for k, v in kwargs.items() if k in accepted})
+
+
+# The delivered operator package has shipped in two layouts: a flat one
+# (``ops.<op>``) and a categorised one (``ops.attention.<op>``). Resolve both so
+# the same tree works against either package build.
+_DSL_PACKAGE_ROOTS = ("cann_ops_transformer.ops", "ops")
+# Some package builds accept ``out=``/``lse=``, newer ones return the tensors.
+_DSL_ATTENTION_TAKES_OUT = [False]
+_DSL_CATEGORIES = (
+    "",
+    "attention.",
+    "moe.",
+    "mhc.",
+    "mc2.",
+    "ffn.",
+    "gmm.",
+    "mamba.",
+    "engram.",
+    "posembedding.",
+)
+
+
+def _dsl_candidates(leaves: tuple[str, ...]) -> tuple[str, ...]:
+    # Prefer the DSL flavour (``<op>.op_dsl.<op>``) over the eager binding, which
+    # exposes a different argument contract.
+    return tuple(
+        f"{root}.{category}{leaf}{flavour}"
+        for flavour in (".op_dsl", "")
+        for root in _DSL_PACKAGE_ROOTS
+        for category in _DSL_CATEGORIES
+        for leaf in leaves
+    )
+
+
+def _import_dsl_module(candidates: tuple[str, ...], attr: str):
+    """Import the first candidate module that actually exposes ``attr``."""
+    last: Exception | None = None
+    for candidate in candidates:
+        try:
+            module = import_module(candidate)
+        except (ModuleNotFoundError, RuntimeError) as exc:
+            # RuntimeError: the package's binding build failed for that flavour.
+            last = exc
+            continue
+        if hasattr(module, attr):
+            return module
+    if last is not None:
+        raise last
+    raise AttributeError(f"no delivered DSL module exposes {attr!r}")
+
+
 @cache
 def _get_dsl_ops(name: str):
     """Load matching compute and metadata APIs from the operator package."""
     suffix = "_dsl" if name in ("quant_lightning_indexer", "quant_sparse_lightning_indexer") else ""
-    compute = import_module(f"ops.{name}{suffix}")
-    metadata = import_module(f"ops.{name}_metadata{suffix}")
+    # Some builds version the indexer module (``<op>_v2``) and/or drop the
+    # ``_dsl`` suffix, so try every combination.
+    names = tuple(f"{base}{sfx}" for sfx in dict.fromkeys(("", suffix)) for base in (name, f"{name}_v2"))
+    compute = _import_dsl_module(_dsl_candidates(names), name)
+    # Some builds export metadata beside compute in the very same module.
+    metadata_leaves = tuple(f"{n}_metadata" for n in names)
+    metadata = _import_dsl_module(_dsl_candidates(metadata_leaves) + _dsl_candidates(names), f"{name}_metadata")
     return getattr(compute, name), getattr(metadata, f"{name}_metadata")
 
 
@@ -208,25 +285,25 @@ def _quant_lightning_indexer_metadata_impl(
 ):
     _, dsl_metadata = _get_dsl_ops("quant_lightning_indexer")
 
-    return dsl_metadata(
-        cu_seqlens_q,
-        cu_seqlens_k,
-        seqused_q,
-        seqused_k,
-        cmp_residual_k,
-        batch_size=batch_size,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
+    return _dsl_call(
+        dsl_metadata,
         num_heads_q=num_heads_q,
         num_heads_k=num_heads_k,
         head_dim=head_dim,
         topk=topk,
-        mask_mode=mask_mode,
-        cmp_ratio=cmp_ratio,
+        quant_mode=_indexer_quant_mode(),
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        cmp_residual_k=cmp_residual_k,
+        batch_size=batch_size,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
         layout_q=layout_q,
         layout_k=layout_k,
-        candidate_topk_blocks=candidate_topk_blocks,
-        candidate_block_size=candidate_block_size,
+        mask_mode=mask_mode,
+        cmp_ratio=cmp_ratio,
     )
 
 
@@ -349,13 +426,15 @@ def _quant_sparse_lightning_indexer_impl(
     dsl_quant_sparse_lightning_indexer, _ = _get_dsl_ops("quant_sparse_lightning_indexer")
 
     return dsl_quant_sparse_lightning_indexer(
+        # 位置参数只放 DSL 的前 5 个形参（query/key/weights/query_dequant_scale/
+        # key_dequant_scale）；topk/quant_mode 及候选块走关键字，否则位置会错位。
         q,
         k,
         w,
         descale_q,
-        candidate_block_indices,
-        candidate_block_length,
-        descale_k=descale_k,
+        descale_k,
+        candidate_block_indices=candidate_block_indices,
+        candidate_block_length=candidate_block_length,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=cu_seqlens_k,
         seqused_q=seqused_q,
@@ -401,26 +480,27 @@ def _quant_sparse_lightning_indexer_metadata_impl(
 ):
     _, dsl_metadata = _get_dsl_ops("quant_sparse_lightning_indexer")
 
-    return dsl_metadata(
-        candidate_block_length,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        seqused_q,
-        seqused_k,
-        cmp_residual_k,
-        batch_size=batch_size,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
+    return _dsl_call(
+        dsl_metadata,
         num_heads_q=num_heads_q,
         num_heads_k=num_heads_k,
         head_dim=head_dim,
         topk=topk,
-        quant_mode=quant_mode,
-        candidate_block_size=candidate_block_size,
-        mask_mode=mask_mode,
-        cmp_ratio=cmp_ratio,
+        quant_mode=_indexer_quant_mode(),
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        cmp_residual_k=cmp_residual_k,
+        batch_size=batch_size,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
         layout_q=layout_q,
         layout_k=layout_k,
+        mask_mode=mask_mode,
+        cmp_ratio=cmp_ratio,
+        candidate_block_length=candidate_block_length,
+        candidate_block_size=candidate_block_size,
     )
 
 
@@ -440,6 +520,7 @@ torch.library.define(
     "cmp_sparse_indices=None, Tensor? ori_block_table=None, Tensor? cmp_block_table=None, Tensor? "
     "cu_seqlens_q=None, Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
     "Tensor? ori_topk_length=None, Tensor? cmp_topk_length=None, Tensor? sinks=None, Tensor? metadata=None, "
+    "int rope_head_dim=64, "
     'int quant_mode, float? softmax_scale=None, str layout_q="TND", str layout_kv="PA_BBND", bool '
     "return_softmax_lse=False) -> (Tensor, Tensor)",
 )
@@ -488,6 +569,7 @@ def _mixed_quant_sparse_flash_mla_fake(
     cmp_topk_length=None,
     sinks=None,
     metadata=None,
+    rope_head_dim: int = 64,
     quant_mode,
     softmax_scale=None,
     layout_q="TND",
@@ -533,9 +615,12 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
     """Generate the core task table through the external operator package."""
     _, dsl_metadata = _get_dsl_ops("mixed_quant_sparse_flash_mla")
 
+    # Pass every argument by keyword: the delivered packages order the leading
+    # parameters differently (some start with the topk lengths, some with the
+    # head geometry), and only the names are stable across builds.
     return dsl_metadata(
-        ori_topk_length,
-        cmp_topk_length,
+        ori_topk_length=ori_topk_length,
+        cmp_topk_length=cmp_topk_length,
         cu_seqlens_q=cu_seqlens_q,
         seqused_q=seqused_q,
         seqused_ori_kv=seqused_ori_kv,
@@ -573,6 +658,7 @@ def _mixed_quant_sparse_flash_mla_impl(
     cmp_topk_length=None,
     sinks=None,
     metadata=None,
+    rope_head_dim: int = 64,
     quant_mode,
     softmax_scale=None,
     layout_q="TND",
@@ -593,8 +679,7 @@ def _mixed_quant_sparse_flash_mla_impl(
     else:
         lse_shape = (0,)
     softmax_lse = torch.empty(lse_shape, dtype=torch.float32, device=q.device)
-    dsl_attention(
-        q,
+    call_kwargs = dict(
         ori_kv=ori_kv,
         cmp_kv=cmp_kv,
         ori_sparse_indices=ori_sparse_indices,
@@ -609,15 +694,26 @@ def _mixed_quant_sparse_flash_mla_impl(
         cmp_topk_length=cmp_topk_length,
         sinks=sinks,
         metadata=metadata,
+        rope_head_dim=rope_head_dim,
         quant_mode=quant_mode,
         softmax_scale=softmax_scale,
         layout_q=layout_q,
         layout_kv=layout_kv,
         return_softmax_lse=return_softmax_lse,
-        out=attn_out,
-        lse=softmax_lse,
     )
-    return (attn_out, softmax_lse)
+    if _DSL_ATTENTION_TAKES_OUT[0] is not False:
+        try:
+            dsl_attention(q, **call_kwargs, out=attn_out, lse=softmax_lse)
+            return (attn_out, softmax_lse)
+        except TypeError:
+            # Package builds that return the tensors instead of filling ``out``.
+            _DSL_ATTENTION_TAKES_OUT[0] = False
+    returned = dsl_attention(q, **call_kwargs)
+    if not isinstance(returned, (tuple, list)):
+        return (returned, softmax_lse)
+    if len(returned) >= 2:
+        return (returned[0], returned[1])
+    return (returned[0], softmax_lse)
 
 
 quant_lightning_indexer_metadata = torch.ops.vllm_ascend.quant_lightning_indexer_metadata.default

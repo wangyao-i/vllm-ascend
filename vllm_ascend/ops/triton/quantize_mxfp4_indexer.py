@@ -46,7 +46,7 @@ def _fp4_e2m1_code(value):
     # Keep a negative-zero code for negative values quantized to zero, exactly
     # like ``_pack_fp4``. IEEE negative zero itself compares equal to zero.
     sign = (value < 0).to(tl.uint8)
-    return code | (sign << 3)
+    return code | (sign * 8)
 
 
 @triton.jit
@@ -85,7 +85,7 @@ def _quantize_mxfp4_indexer_kernel(
     exponent1 = _ceil_e8m0_scale_byte(scale1)
     exponent2 = _ceil_e8m0_scale_byte(scale2)
     exponent3 = _ceil_e8m0_scale_byte(scale3)
-    packed_scale = exponent0 | (exponent1 << 8) | (exponent2 << 16) | (exponent3 << 24)
+    packed_scale = exponent0 | (exponent1 * 256) | (exponent2 * 65536) | (exponent3 * 16777216)
     tl.store(scale_ptr + row, packed_scale)
 
     pair_offsets = tl.arange(0, BLOCK_WIDTH // 2)
@@ -95,13 +95,13 @@ def _quantize_mxfp4_indexer_kernel(
     odd_group = odd_offsets // GROUP_SIZE
     even_exponent = _select_group_value(even_group, exponent0, exponent1, exponent2, exponent3)
     odd_exponent = _select_group_value(odd_group, exponent0, exponent1, exponent2, exponent3)
-    even_scale = (even_exponent << 23).to(tl.float32, bitcast=True)
-    odd_scale = (odd_exponent << 23).to(tl.float32, bitcast=True)
+    even_scale = (even_exponent * 8388608).to(tl.float32, bitcast=True)
+    odd_scale = (odd_exponent * 8388608).to(tl.float32, bitcast=True)
     even = tl.load(input_ptr + row * BLOCK_WIDTH + even_offsets).to(tl.float32) / even_scale
     odd = tl.load(input_ptr + row * BLOCK_WIDTH + odd_offsets).to(tl.float32) / odd_scale
     even_code = _fp4_e2m1_code(even)
     odd_code = _fp4_e2m1_code(odd)
-    packed = (even_code & 0x0F) | ((odd_code & 0x0F) << 4)
+    packed = (even_code & 0x0F) | ((odd_code & 0x0F) * 16)
     tl.store(data_ptr + row * (BLOCK_WIDTH // 2) + pair_offsets, packed)
 
 
@@ -175,11 +175,11 @@ def _write_mxfp4_indexer_cache_kernel(
         exponent2,
         exponent3,
     )
-    even_scale = (even_exponent << 23).to(tl.float32, bitcast=True)
-    odd_scale = (odd_exponent << 23).to(tl.float32, bitcast=True)
+    even_scale = (even_exponent * 8388608).to(tl.float32, bitcast=True)
+    odd_scale = (odd_exponent * 8388608).to(tl.float32, bitcast=True)
     even = tl.load(input_ptr + row * BLOCK_WIDTH + even_offsets).to(tl.float32) / even_scale
     odd = tl.load(input_ptr + row * BLOCK_WIDTH + odd_offsets).to(tl.float32) / odd_scale
-    packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) << 4)
+    packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) * 16)
     data_base = page * DATA_PAGE_STRIDE + slot * DATA_ROW_STRIDE
     tl.store(data_cache_ptr + data_base + pair_offsets, packed, mask=valid)
 
