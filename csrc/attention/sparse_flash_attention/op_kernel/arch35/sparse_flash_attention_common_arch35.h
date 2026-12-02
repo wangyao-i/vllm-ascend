@@ -38,7 +38,7 @@ constexpr uint32_t CV_RATIO = 2;
 // The 1:2 pipeline is preserved on A6 by running the vector work of both
 // former AIVs sequentially inside the single AIV (see ConstInfo::mPasses).
 // This constant also drives the cross-core flag protocol in
-// common/op_kernel/buffer.h, which hard-codes the two-AIV flag ids.
+// common/op_kernel/buffer.h, which signals the second AIV only for 1:2 kernels.
 #if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
 constexpr uint32_t AIV_PER_AIC = 1;
 #define FA_AIV_PER_AIC 1
