@@ -144,6 +144,20 @@ class DeviceInfo:
         return int(chip_logic_id)
 
     def get_running_npus(self) -> list[int]:
+        if ASCEND_RT_VISIBLE_DEVICES:
+            visible = {int(item) for item in ASCEND_RT_VISIBLE_DEVICES.split(",")}
+            # proc-mem accepts physical IDs. Only query direct, single-chip mappings.
+            if all(list(self.npu_map_info.get(str(i), {}).values()) == [str(i)] for i in visible):
+                running = []
+                for device in sorted(visible):
+                    details, code = execute_command(["npu-smi", "info", "-t", "proc-mem", "-i", str(device)])
+                    if code:
+                        break
+                    if re.search(r"Process id:\s*\d+", details):
+                        running.append(device)
+                else:
+                    if running:
+                        return running
         npu_message, _ = execute_command(["npu-smi", "info"])
         in_proc_section = False
         proc_npu_field = ""
