@@ -382,9 +382,16 @@ def scatter_cache_sk(
 
 
 def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
-    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk]."""
+    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk].
+
+    v7: the A6 kernel dereferences every slot of this list, so the -1 sentinel
+    used to mean "no entry" traps it (MTE 95 / 507015).  Pin invalid slots to 0
+    instead: capture-time dummy selections are entirely invalid, which used to
+    make every captured graph fault on replay.
+    """
+    indices = indices.clamp_min(0)
     if indices.shape[-1] < topk:
-        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=-1)
+        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=0)
     return indices.unsqueeze(1).contiguous().int()
 
 
@@ -769,7 +776,8 @@ class AscendDSAV41Impl:
                 sinks=attn.attn_sink,
                 softmax_scale=attn.softmax_scale,
                 compress_ratio=self.role.compress_ratio,
-                index_topk=self.topology.index_topk,
+                # v8: draft layers are built with topology=None (dspark.py:134)
+                index_topk=0 if self.topology is None else self.topology.index_topk,
             )
         has_compressed = self.role.compress_ratio in (1, 2)
         # SparseFlashMla only accepts cmp_ratio in [1, 128], where 1 means "no
@@ -1428,6 +1436,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         else:
             req.ori_win_left = max(0, window_size - 1)
             req.ori_win_right = 0
+        if req.ori_mask_mode == 4 and req.ori_sparse_indices is not None:
+            # v6: band mode owns visibility (window + ori_topk_length); an index
+            # list is illegal there and its -1 padding traps the kernel
+            # (MTE 95 / 507015).  Capture still hands one over for draft rows.
+            req.ori_sparse_indices = None
         return max_ori_seq_len
 
 
