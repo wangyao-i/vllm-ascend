@@ -57,7 +57,13 @@ class DeepseekV41Indexer(nn.Module):
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         # The index cache plane and this write path share one contract; the spec
         # asks the same function, so the two can never pick different layouts.
-        self.fp8_cache = self.packed_cache_ops is None and indexer_fp8_cache_contract()
+        # A5 (non-A6) packed backends own the whole indexer contract and return
+        # before this flag matters. The A6 backend only takes over the attention
+        # planes, so the fp8 contract must still follow the cache spec here;
+        # otherwise the query/key get int8-quantised while the delivered QLI
+        # enforces the fp8 signature (EZ1009).
+        _a5_indexer = self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False)
+        self.fp8_cache = indexer_fp8_cache_contract() and not _a5_indexer
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -125,7 +131,7 @@ class DeepseekV41Indexer(nn.Module):
         DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache[0]
-        if self.packed_cache_ops is not None:
+        if self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False):
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             if self.k_cache_folded is not None:
                 fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache[0], slots)
@@ -195,7 +201,7 @@ class DeepseekV41Indexer(nn.Module):
         return self._output(self.weights_proj, hidden_states).float() * self.weights_scale
 
     def quantize_query(self, query):
-        if self.packed_cache_ops is not None:
+        if self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False):
             return quantize_mxfp4_indexer(query)
         if self.fp8_cache:
             # Same FP8 query quantisation the index cache and QLI kernel use;
@@ -255,7 +261,7 @@ class DeepseekV41Indexer(nn.Module):
                 candidates = torch.full(candidate_shape, -1, dtype=torch.int32, device=query.device)
             return selected, candidates
 
-        if self.packed_cache_ops is not None:
+        if self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False):
             return self.packed_cache_ops.run_a5_indexer(
                 query,
                 weights,

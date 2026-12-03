@@ -52,7 +52,15 @@ else:
 class BaseDeviceAdaptor:
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
-        """Return the packed-cache ABI implementation, or use standard caches."""
+        """Return the packed-cache ABI implementation, or use standard caches.
+
+        A6 speaks the 608-byte fp8 page, not A5's 544/320 packed layout. Off by
+        default: the bf16 + indexer-fp8 path must stay byte-identical.
+        """
+        if os.environ.get("V41_A6_FP8") == "1":
+            from vllm_ascend.models.deepseek_v41.a6_packed_cache import A6PackedCacheOps
+
+            return A6PackedCacheOps
         return None
 
     @staticmethod
