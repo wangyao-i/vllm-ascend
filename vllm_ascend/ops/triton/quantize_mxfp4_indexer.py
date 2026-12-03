@@ -85,7 +85,12 @@ def _quantize_mxfp4_indexer_kernel(
     exponent1 = _ceil_e8m0_scale_byte(scale1)
     exponent2 = _ceil_e8m0_scale_byte(scale2)
     exponent3 = _ceil_e8m0_scale_byte(scale3)
-    packed_scale = exponent0 | (exponent1 * 256) | (exponent2 * 65536) | (exponent3 * 16777216)
+    packed_scale = (
+        exponent0.to(tl.int32)
+        | (exponent1.to(tl.int32) * 256)
+        | (exponent2.to(tl.int32) * 65536)
+        | (exponent3.to(tl.int32) * 16777216)
+    )
     tl.store(scale_ptr + row, packed_scale)
 
     pair_offsets = tl.arange(0, BLOCK_WIDTH // 2)
@@ -95,8 +100,8 @@ def _quantize_mxfp4_indexer_kernel(
     odd_group = odd_offsets // GROUP_SIZE
     even_exponent = _select_group_value(even_group, exponent0, exponent1, exponent2, exponent3)
     odd_exponent = _select_group_value(odd_group, exponent0, exponent1, exponent2, exponent3)
-    even_scale = (even_exponent * 8388608).to(tl.float32, bitcast=True)
-    odd_scale = (odd_exponent * 8388608).to(tl.float32, bitcast=True)
+    even_scale = (even_exponent.to(tl.int32) * 8388608).to(tl.float32, bitcast=True)
+    odd_scale = (odd_exponent.to(tl.int32) * 8388608).to(tl.float32, bitcast=True)
     even = tl.load(input_ptr + row * BLOCK_WIDTH + even_offsets).to(tl.float32) / even_scale
     odd = tl.load(input_ptr + row * BLOCK_WIDTH + odd_offsets).to(tl.float32) / odd_scale
     even_code = _fp4_e2m1_code(even)
@@ -175,8 +180,8 @@ def _write_mxfp4_indexer_cache_kernel(
         exponent2,
         exponent3,
     )
-    even_scale = (even_exponent * 8388608).to(tl.float32, bitcast=True)
-    odd_scale = (odd_exponent * 8388608).to(tl.float32, bitcast=True)
+    even_scale = (even_exponent.to(tl.int32) * 8388608).to(tl.float32, bitcast=True)
+    odd_scale = (odd_exponent.to(tl.int32) * 8388608).to(tl.float32, bitcast=True)
     even = tl.load(input_ptr + row * BLOCK_WIDTH + even_offsets).to(tl.float32) / even_scale
     odd = tl.load(input_ptr + row * BLOCK_WIDTH + odd_offsets).to(tl.float32) / odd_scale
     packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) * 16)

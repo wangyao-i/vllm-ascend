@@ -37,8 +37,16 @@ def _dsl_call(fn, /, **kwargs):
     "got multiple values for argument '...'".
     """
     import inspect
+    import warnings
 
     accepted = inspect.signature(fn).parameters
+    dropped = sorted(k for k in kwargs if k not in accepted)
+    if dropped and not _DROPPED_WARNED.get(id(fn)):
+        _DROPPED_WARNED[id(fn)] = True
+        warnings.warn(
+            f"{getattr(fn, '__name__', fn)} does not accept {', '.join(dropped)}; dropping it may change behaviour",
+            stacklevel=2,
+        )
     return fn(**{k: v for k, v in kwargs.items() if k in accepted})
 
 
@@ -47,7 +55,10 @@ def _dsl_call(fn, /, **kwargs):
 # the same tree works against either package build.
 _DSL_PACKAGE_ROOTS = ("cann_ops_transformer.ops", "ops")
 # Some package builds accept ``out=``/``lse=``, newer ones return the tensors.
-_DSL_ATTENTION_TAKES_OUT = [False]
+# Try the fill-in-place convention first: builds that require out=/lse= never
+# worked with the old [False] default, and a silent (None, lse) came back instead.
+_DSL_ATTENTION_TAKES_OUT = [True]
+_DROPPED_WARNED: dict[int, bool] = {}
 _DSL_CATEGORIES = (
     "",
     "attention.",

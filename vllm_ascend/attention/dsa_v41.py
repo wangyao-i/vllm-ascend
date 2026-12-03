@@ -778,6 +778,9 @@ class AscendDSAV41Impl:
                 compress_ratio=self.role.compress_ratio,
                 # v8: draft layers are built with topology=None (dspark.py:134)
                 index_topk=0 if self.topology is None else self.topology.index_topk,
+                # v9: computed once in build_a5_smla_metadata (request-level
+                # cache_kind), not re-derived from the role-level ratio here.
+                has_cmp_kv=getattr(self, "_a6_has_cmp_kv", None),
             )
         has_compressed = self.role.compress_ratio in (1, 2)
         # SparseFlashMla only accepts cmp_ratio in [1, 128], where 1 means "no
@@ -1628,7 +1631,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     # seqused_ori_kv / cmp_* / mask modes. This mirrors the
                     # in-tree non-packed branch, which is the A6-shaped source of
                     # truth, so the two paths cannot drift apart.
-                    has_compressed = operator_ratio in (1, 2)
+                    # v9: single source of truth. metadata and compute must agree,
+                    # otherwise an SWA-only request gets has_cmp_kv=False here while
+                    # qsmla still passes cmp_* -> descAlignBuf invalid (507015).
+                    has_compressed = operator_ratio in (1, 2) and index_topk > 0
+                    self._a6_has_cmp_kv = has_compressed
                     ori_kv_lens = req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens
                     value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
                         num_heads_q=n_local_heads,
@@ -1648,7 +1655,9 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                         ori_topk=req.ori_sparse_indices.shape[-1] if req.ori_sparse_indices is not None else 0,
                         ori_topk_length=req.ori_topk_length,
                         cmp_topk=(index_topk if has_compressed else 0),
-                        cmp_ratio=operator_ratio,
+                        # the delivered op only accepts cmp_ratio in [1, 128];
+                        # 0 means "no compression" but is rejected, so floor it.
+                        cmp_ratio=(operator_ratio if operator_ratio >= 1 else 1),
                         ori_mask_mode=req.ori_mask_mode,
                         cmp_mask_mode=(3 if has_compressed else 0),
                         ori_win_left=req.ori_win_left,

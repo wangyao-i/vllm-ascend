@@ -36,6 +36,14 @@ def _sparse_indices_3d(t: torch.Tensor | None) -> torch.Tensor | None:
     return t.unsqueeze(1) if t is not None and t.dim() == 2 else t
 
 
+def _derive_topk_lengths(indices: torch.Tensor | None) -> torch.Tensor | None:
+    """可见条数：indices 里 >=0 的个数；给 pad 过的 [T, 1, topk] 当 topk_length 用。"""
+    if indices is None:
+        return None
+    flat = indices if indices.dim() == 2 else indices.squeeze(1)
+    return (flat >= 0).sum(dim=-1, dtype=torch.int32)
+
+
 def _topk_lengths_2d(t: torch.Tensor | None) -> torch.Tensor | None:
     """layout_q="TND" 下 ori_topk_length 必须是 [T, 1]；一维输入自动补一维（EZ0012）。"""
     return t.unsqueeze(-1) if t is not None and t.dim() == 1 else t
@@ -102,6 +110,7 @@ class A6PackedCacheOps(MixedQuantPackedCacheOps):
         compressed_lengths=None,
         compress_ratio=1,
         index_topk=0,
+        has_cmp_kv=None,
         **kwargs,
     ):
         """Run the packaged fp8 mixed-quant SparseFlashMla over 608-byte pages.
@@ -117,7 +126,12 @@ class A6PackedCacheOps(MixedQuantPackedCacheOps):
 
         attention_op, _ = _get_mixed_quant_sparse_flash_mla_ops()
         swa = metadata.swa
-        has_compressed = compress_ratio in (1, 2)
+        if has_cmp_kv is None:
+            # No request-level answer from the metadata builder: keep the old rule,
+            # but never enter the cmp branch without a usable top-k.
+            has_compressed = compress_ratio in (1, 2) and int(index_topk) > 0
+        else:
+            has_compressed = bool(has_cmp_kv)
         ratio = compress_ratio if has_compressed else 1
         num_reqs = int(swa.num_reqs)
 
@@ -141,8 +155,17 @@ class A6PackedCacheOps(MixedQuantPackedCacheOps):
             ori_kv=_page_view_fp8(ori_kv),
             cmp_kv=_page_view_fp8(cmp_kv) if has_compressed else None,
             ori_sparse_indices=_sparse_indices_3d(swa.ori_sparse_indices),
-            ori_topk_length=_topk_lengths_2d(swa.ori_topk_length),
+            # pad_sparse_indices pins invalid slots to 0; the kernel must see the
+            # visible count, or it attends slot 0 for every padded entry.
+            ori_topk_length=_topk_lengths_2d(
+                swa.ori_topk_length if swa.ori_topk_length is not None else _derive_topk_lengths(swa.ori_sparse_indices)
+            ),
             cmp_sparse_indices=_sparse_indices_3d(cmp_indices),
+            # compressed_lengths was accepted but never forwarded; without this the
+            # padded slots are visible and the kernel attends slot 0 for them.
+            cmp_topk_length=_topk_lengths_2d(
+                compressed_lengths if compressed_lengths is not None else _derive_topk_lengths(compressed_indices)
+            ),
             ori_block_table=swa.block_table[:num_reqs],
             cmp_block_table=cmp_block_table,
             cu_seqlens_q=swa.query_start_loc[: num_reqs + 1],
