@@ -136,6 +136,9 @@ class HardwareCapability(Enum):
     GRAPH_MM_REDUCE_SCATTER_FUSION = auto()
     # Register the FX graph rewrite that fuses the supported muls-plus-add pattern.
     GRAPH_MULS_ADD_FUSION = auto()
+    # Out-of-place torch._foreach_add (aclnnForeachAddListV2). The in-place V1
+    # form exists on every generation; only V2 is missing on A6.
+    FOREACH_ADD_V2 = auto()
     # Register the FX graph rewrites for supported RMSNorm-plus-quant patterns.
     GRAPH_NORM_QUANT_FUSION = auto()
     # Register the FX graph rewrite that fuses q/k RMSNorm, RoPE and the weight-less
@@ -154,6 +157,7 @@ class HardwareCapability(Enum):
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
     LOCAL_KV_COMM_RESOURCE = auto()
+    DISABLE_OP_EARLY_START = auto()
     # Use vLLM-Ascend's custom BGMV/SGMV LoRA kernels when rank constraints also pass.
     LORA_CUSTOM_OPS = auto()
     # Use the token-fused MLA cache protocol for eligible FlashMLA models.
@@ -193,9 +197,17 @@ class HardwareCapability(Enum):
     RMS_NORM_CAST = auto()
     # Fused RMSNorm and dynamic per-token INT8 quantization on A3.
     RMS_NORM_DYNAMIC_QUANT = auto()
+    # Fused Triton split+QKV RMSNorm+MRoPE kernel for Qwen3.5 attention.
+    SPLIT_QKV_RMSNORM_MROPE = auto()
     # Import and register the compiled vLLM-Ascend custom-op library at runtime.
     # This is independent of whether custom ops are enabled by default.
     RUNTIME_CUSTOM_OPS = auto()
+    # The fused Gemma RMSNorm custom op needs aclnnGemmaRmsNorm, which ships no
+    # ascend960dt binary.
+    GEMMA_RMS_NORM_OP = auto()
+    # The fused add+RMSNorm+bias custom op needs aclnnAddRmsNormBias, which
+    # CANN does not provide for A6 (no libopapi symbol, no ascend960dt kernel).
+    ADD_RMS_NORM_BIAS_OP = auto()
     # Legacy implementation selector: install the standard worker patch bundle.
     STANDARD_WORKER_PATCHES = auto()
     # Legacy implementation selector: install the standard Mamba platform patch.
@@ -273,6 +285,7 @@ class DeviceAdaptorFamily(Enum):
     STANDARD = auto()
     FP8_OPTIMIZED = auto()
     COMPATIBILITY = auto()
+    A6 = auto()
 
 
 class DeviceAddressingMode(Enum):
@@ -383,6 +396,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
@@ -390,6 +404,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
         HardwareCapability.GRAPH_QKV_NORM_ROPE_FUSION,
         HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
@@ -421,6 +436,102 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.MM_REDUCE_SCATTER_BF16,
     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
     HardwareCapability.RMS_NORM_CAST,
+}
+# A6-ADAPT: A6 reuses A5's validated capability set (the silicon is close to
+# A5 and both are whitelists that exclude ATB). A6-specific exclusions are
+# applied in the A6 profile below.
+_A5_CAPABILITIES = frozenset(
+    {
+        HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
+        HardwareCapability.SCATTER_ND_CACHE_STORE,
+        HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+        HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.CANN_MEGAMOE_MXFP,
+        HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
+        HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
+        HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+        HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
+        HardwareCapability.DSV4_COMPRESSED_CACHE,
+        HardwareCapability.DSV41_PACKED_CACHE,
+        HardwareCapability.ENGRAM_UNROTATED_GATE,
+        HardwareCapability.ENGRAM_MXFP8,
+        HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
+        HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
+        HardwareCapability.FLA_GDN_PREFILL,
+        HardwareCapability.FP8_ATTENTION,
+        HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+        HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
+        HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
+        HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+        HardwareCapability.LOCAL_KV_COMM_RESOURCE,
+        HardwareCapability.LORA_CUSTOM_OPS,
+        HardwareCapability.MLA_FLASH,
+        HardwareCapability.MLAPO_NATIVE_WEIGHTS,
+        HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+        HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
+        HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
+        HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
+        HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
+        HardwareCapability.NPUGRAPH_EX,
+        HardwareCapability.RUNTIME_CUSTOM_OPS,
+        HardwareCapability.STANDARD_MAMBA_PATCH,
+        HardwareCapability.STANDARD_WORKER_PATCHES,
+        HardwareCapability.SWIGLU_OAI_MX_QUANT,
+        HardwareCapability.TRITON_BATCH_MEMCPY,
+        HardwareCapability.UNRESTRICTED_MLAPO,
+    }
+)
+# A6 does not support the ATB extension contracts: no nnal/libatb.so on A6 hosts.
+# A6-ADAPT: no compiled extension on A6
+_A6_UNSUPPORTED_CAPABILITIES = frozenset(
+    {
+        # Use generic cache writes without changing tensor views or dtypes.
+        HardwareCapability.SCATTER_ND_CACHE_STORE,
+        HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+        HardwareCapability.FLA_GDN_PREFILL,
+        HardwareCapability.ATB_EXTENSIONS,
+        HardwareCapability.ATB_WARMUP,
+        # A6-ASC-FUSION: custom ops are available again. The kernel library
+        # builds through the ASC CMake toolchain (find_package(ASC) plus
+        # --npu-arch=dav-9201) instead of the legacy ascendc.cmake route, so
+        # vllm_ascend_C is no longer missing on A6.
+        # A6-ADAPT: no aclnnForeachAddListV2 on A6
+        # The muls_add pass traces its pattern with torch._foreach_add, which
+        # lowers to aclnnForeachAddListV2 and fails with 561103
+        # (AclOpKernelInit failed) on A6's CANN 9.2.0. The in-place V1 variant
+        # works; only the out-of-place V2 form is missing.
+        HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        # The current A6 CANN MatMul+ReduceScatter kernel rejects the fusion pass's
+        # AIV communication mode. Sequence parallelism can use the unfused ops.
+        HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
+        # Only the out-of-place V2 form is missing; the in-place V1 form works.
+        # GRAPH_MULS_ADD_FUSION itself stays available: the muls_add pass now
+        # registers just the plain mul+add patterns on A6, and those never trace a
+        # torch._foreach_add (see MulsAddFusionPass).
+        HardwareCapability.FOREACH_ADD_V2,
+        # A6-ADAPT: no TopKTopP kernel
+        # libopapi.so exports aclnnApplyTopKTopP, but the ascend960dt (and
+        # ascend910_93) op package registers no TopKTopP binary, so
+        # torch_npu.npu_top_k_top_p fails with 561000
+        # ("ApplyTopKTopPWithSorted does not has any binary"). Sampling keeps
+        # the pytorch fallback from worker/v2/sample/apply_top_k_top_p.py.
+        HardwareCapability.NPU_TOP_K_TOP_P,
+        # A6-ADAPT: no aclnnGemmaRmsNorm kernel
+        # libopapi.so exports the symbol, but CANN registers no ascend960dt
+        # GemmaRmsNorm binary, so aclnnGemmaRmsNorm fails with EZ1009.
+        # RMSNorm with (1 + weight) is the documented equivalent.
+        HardwareCapability.GEMMA_RMS_NORM_OP,
+        # A6-ADAPT: no aclnnAddRmsNormBias kernel
+        # Same as GemmaRmsNorm: no ascend960dt binary, so RMSNorm with residual
+        # falls back to npu_add_rms_norm plus a bias add.
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
+    }
+)
+_A6_CAPABILITIES = (_A5_CAPABILITIES - _A6_UNSUPPORTED_CAPABILITIES) | {
+    HardwareCapability.DISABLE_OP_EARLY_START,
+    # Requires the Triton backend to use the A6 core counts for AutoBlockify.
+    HardwareCapability.SPLIT_QKV_RMSNORM_MROPE,
 }
 _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
 _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyType(
@@ -545,6 +656,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,
+                    HardwareCapability.FOREACH_ADD_V2,
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,
                     HardwareCapability.LOCAL_KV_COMM_RESOURCE,
                     HardwareCapability.LORA_CUSTOM_OPS,
@@ -568,6 +680,20 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.NPU_TOP_K_TOP_P,
                 }
             ),
+        ),
+        # Ascend960 (A6): silicon is close to A5. Reuse A5's validated
+        # capability set minus the ATB contracts A6 does not support.
+        AscendDeviceType.A6: HardwareProfile(
+            _device_type=AscendDeviceType.A6,
+            attention_backend_family=AttentionBackendFamily.STANDARD,
+            cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
+            default_worker_cls=_DEFAULT_WORKER_CLS,
+            device_adaptor_family=DeviceAdaptorFamily.A6,
+            device_addressing_mode=DeviceAddressingMode.DIRECT,
+            weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
+            moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
+            quantization_backend_family=QuantizationBackendFamily.STANDARD,
+            capabilities=_A6_CAPABILITIES,
         ),
     }
 )

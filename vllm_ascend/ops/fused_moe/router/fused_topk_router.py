@@ -259,7 +259,11 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 # The PyTorch vision route indexes the table itself. The fused
                 # kernel accepts INT32/INT64 IDs and maps -1 to zero on load.
                 input_ids = input_ids.to(torch.int64)
-                input_ids = torch.where(input_ids == -1, 0, input_ids)
+                # Padded slots carry the -1 sentinel and must read as token 0.
+                # clamp_min keeps that semantics while avoiding the int64
+                # masked-fill lowering of torch.where, whose Fill_INT64 kernel
+                # faults on A6 (Fill_INT64_INT64_high_performance_101).
+                input_ids = input_ids.clamp_min(0)
                 topk_weights, topk_ids = select_deepseek_v4_vision_experts(
                     router_logits=router_logits,
                     input_ids=input_ids,

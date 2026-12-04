@@ -206,9 +206,9 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "compressor_metadata"
         "quant_lightning_indexer_v2"
         "quant_lightning_indexer_v2_metadata"
-        "kv_quant_sparse_attn_sharedkv"
+        #"kv_quant_sparse_attn_sharedkv"  # A6——TODO 没编译成功 需要继续定位
         "kv_quant_sparse_flash_attention_vllm"
-        "kv_quant_sparse_attn_sharedkv_metadata"
+        #"kv_quant_sparse_attn_sharedkv_metadata"  # A6——TODO 没编译成功 需要继续定位
         "hc_post"
         "hc_pre"
         "swiglu_group_quant"
@@ -224,6 +224,41 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
+elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
+    log "matched SOC branch: ascend960"
+    # A6 uses SDK SparseFlashAttention; avoid a competing registration.
+    # dependency: catlass
+    setup_catlass_dependency
+
+    CUSTOM_OPS_ARRAY=(
+        "recurrent_gated_delta_rule_v310"
+        "chunk_gated_delta_rule_fwd_h_vllm"
+        "scatter_nd_update_sk"
+        "add_rms_norm_bias"
+        "moe_gating_top_k_hash"
+        "inplace_partial_rotary_mul"
+        "kv_compress_epilog_v2"
+        #"compressor"  # A6: 9.3 的 op_compile_info 校验报 invalid input，已走交付包 npu_compressor
+        "compressor_metadata"
+        "quant_lightning_indexer_v2"
+        "quant_lightning_indexer_v2_metadata"
+        "kv_quant_sparse_flash_attention_vllm"
+        "kv_quant_sparse_attn_sharedkv_metadata"
+        "hc_post"
+        "hc_pre"
+        "swiglu_group_quant"
+        "situ_mx_quant"
+        "grouped_matmul_situ_quant"
+        "indexer_compress_epilog_v2"
+        "attn_res_fwd"
+        "chunk_fwd_o_vllm"
+        "k2q_csr"
+    )
+
+    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
+    SOC_ARG="${SOC_VERSION%%_*}"
+    SOC_ARG="${SOC_ARG,,}"
+    [[ "$SOC_ARG" =~ ^ascend960(dt|pr)$ ]] || SOC_ARG="ascend960dt"
 else
     # others
     # currently, no custom aclnn ops for other series
