@@ -222,12 +222,10 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     SOC_ARG="ascend950"
 elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
     log "matched SOC branch: ascend960"
-    # ASCEND960DT (A6) series
     # dependency: catlass
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
-        "sparse_flash_attention"
         "recurrent_gated_delta_rule_v310"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
@@ -254,10 +252,13 @@ elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
         "k2q_csr"
     )
 
-    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="${SOC_VERSION%%_*}"
     SOC_ARG="${SOC_ARG,,}"
     [[ "$SOC_ARG" =~ ^ascend960(dt|pr)$ ]] || SOC_ARG="ascend960dt"
+    if [[ "$SOC_ARG" == "ascend960dt" ]]; then
+        CUSTOM_OPS_ARRAY+=("sparse_flash_attention")
+    fi
+    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
 else
     # others
     # currently, no custom aclnn ops for other series

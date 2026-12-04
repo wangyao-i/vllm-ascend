@@ -121,6 +121,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention(
     char *layout_query_ptr = const_cast<char *>(layout_query_str.c_str());
     char *layout_kv_ptr = const_cast<char *>(layout_kv_str.c_str());
 
+    // The active custom OPP supplies this ACLNN entry on Ascend960DT.
     EXEC_NPU_CMD(
         aclnnSparseFlashAttention,
         query,
