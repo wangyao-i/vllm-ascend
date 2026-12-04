@@ -2742,7 +2742,15 @@ at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
 // Adapted from ops-transformer attention/lightning_indexer_v2/torch_extension.
 // Preserve the upstream ACLNN argument order and output protocol.
 namespace li_v2 {
-constexpr int64_t LI_V2_METADATA_SIZE = 2048;
+// A6-ASC-FUSION: LI v2 metadata 的尺寸与 QLI v2 共用同一套"实际核数"口径。
+// CANN 侧自 2026-11-30 包起（ops-transformer !15235, fix/li-metadata）改为
+//     metadata_size = align_up(8 * (cube_core_num + vector_core_num), 1024)
+// Ascend960DT(968B7) 实测 cube=64 / vector=64（与 quant LI v2 同一套核数，见
+// csrc/attention/quant_lightning_indexer_v2/op_kernel/quant_lightning_indexer_v2_metadata.h），
+// 8*(64+64) = 1024 → 正好一个对齐块，与 QLI_V2_METADATA_TOTAL_SIZE = 1024 双向一致。
+// 原值 2048 是 8*(80+80)=1280 → 对齐 2048 的 A5/80 核假设；A6 上按 2048 传会被 aclnn 判
+//   EZ0014 ... Parameter metadata ... has incorrect shape size 2048. It should be 1024.
+constexpr int64_t LI_V2_METADATA_SIZE = 1024;
 inline at::Tensor li_v2_optional_tensor(const c10::optional<at::Tensor>& value, at::Device device)
 {
     return value.has_value() ? *value : at::empty({0}, at::TensorOptions().dtype(at::kInt).device(device));

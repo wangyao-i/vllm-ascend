@@ -307,7 +307,10 @@ at::Tensor npu_lightning_indexer_v2_metadata_meta(int64_t numHeadsQ, int64_t num
                                     int64_t maxSeqlenQ, int64_t maxSeqlenK, c10::string_view layoutQ,
                                     c10::string_view layoutK, int64_t maskMode, int64_t cmpRatio)
 {
-    return at::empty_symint(c10::SymDimVector{2048}, at::TensorOptions().dtype(at::kInt).device(c10::kMeta));
+    // A6-ASC-FUSION: 必须与 csrc/torch_binding.cpp 的 LI_V2_METADATA_SIZE 一致，
+    // 否则 fake/compiled 图与 device 侧形状不同（对齐到核数后的一个 1024 块）
+    return at::empty_symint(c10::SymDimVector{c10::SymInt(1024)},
+                            at::TensorOptions().dtype(at::kInt).device(c10::kMeta));
 }
 
 std::tuple<at::Tensor, at::Tensor> npu_lightning_indexer_v2_meta(
