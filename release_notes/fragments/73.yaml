@@ -11,4 +11,5 @@ entries:
     text: >-
       Added the V41_A6_FP8 switch (default 0) and the V41_ROPE_HEAD_DIM override
       (default 64) for the A6 fp8 packed page; both default to the existing
-      behaviour.
+      behaviour. The switch itself was retired in #78: an fp8 --kv-cache-dtype
+      now selects the page and V41_A6_FP8 is ignored.

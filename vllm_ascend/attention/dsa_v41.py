@@ -10,7 +10,6 @@ moving cache or scheduler knowledge back into the model.
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from typing import Any
 
 import torch
@@ -324,12 +323,14 @@ def _request_counts(common: Any, num_reqs: int):
     return num_decodes, num_decode_tokens, num_prefills, num_prefill_tokens
 
 
-@lru_cache(maxsize=1)
 def _sk_cache_store_supported() -> bool:
     """Whether the custom ``npu_scatter_nd_update_sk`` store applies here.
 
     The kernel library is built for one SoC family, so a stack without the
     contract has no kernel for it and the call fails instead of falling back.
+    Deliberately uncached: the answer depends on the engine decision recorded
+    from ``--kv-cache-dtype``, which is not available when this module is
+    imported. Caching it would freeze whichever answer the first caller saw.
     """
     from vllm_ascend.models.deepseek_v41.cache_config import uses_v41_a6_fp8
 
