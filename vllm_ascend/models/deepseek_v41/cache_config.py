@@ -100,10 +100,7 @@ def set_v41_a6_fp8_from_cache_config(cache_config) -> None:
     if cache_config is None:
         return
     if os.environ.get("V41_A6_FP8") is not None:
-        logger.warning(
-            "V41_A6_FP8 is retired and ignored; --kv-cache-dtype decides the "
-            "DeepSeek V4.1 cache page now."
-        )
+        logger.warning("V41_A6_FP8 is retired and ignored; --kv-cache-dtype decides the DeepSeek V4.1 cache page now.")
     dtype = str(getattr(cache_config, "cache_dtype", "") or "").lower()
     if dtype.startswith("mxfp8"):
         logger.warning(
