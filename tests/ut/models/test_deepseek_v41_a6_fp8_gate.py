@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 pytest.importorskip("torch_npu", reason="vllm_ascend requires torch_npu")
 
@@ -17,7 +18,16 @@ def _engine(dtype):
 
 @pytest.fixture(autouse=True)
 def _reset_decision(monkeypatch):
+    """Fresh decision on a synthetic A6 profile: the gate is device-scoped."""
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
     monkeypatch.setattr(cache_config, "_A6_FP8_DECIDED", None)
+    monkeypatch.setattr(
+        cache_config,
+        "get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A6),
+    )
     yield
     monkeypatch.setattr(cache_config, "_A6_FP8_DECIDED", None)
 
@@ -27,7 +37,10 @@ def _reset_decision(monkeypatch):
     [
         ("fp8", True),
         ("fp8_e4m3", True),
-        ("fp8_e5m2", True),
+        # Different value encoding: re-paging it as E4M3 would change the
+        # numbers, not just the layout.
+        ("fp8_e5m2", False),
+        ("fp8_inc", False),
         # E8M0 block scales over 512-token blocks; no Ascend implementation, so
         # it must not be silently re-paged as the E4M3 + bf16 layout.
         ("mxfp8", False),
@@ -58,12 +71,58 @@ def test_the_retired_env_switch_no_longer_decides(monkeypatch):
     assert cache_config.uses_v41_a6_fp8() is True
 
 
-def test_other_adaptors_never_speak_the_a6_page():
-    from vllm_ascend.device.device_op import Ascend310PDeviceAdaptor, BaseDeviceAdaptor
+def _spec_on(device_type, monkeypatch):
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    monkeypatch.setattr(
+        cache_config,
+        "get_current_hardware_profile",
+        lambda: get_hardware_profile(device_type),
+    )
+    return cache_config.make_swa_cache_spec(
+        block_size=32,
+        window_size=4096,
+        head_size=cache_config.MLA_HEAD_DIM,
+        dtype=torch.bfloat16,
+        cache_dtype="fp8",
+    )
+
+
+def test_a6_fp8_gets_the_608_byte_page(monkeypatch):
+    from vllm_ascend.device.hardware import AscendDeviceType
 
     cache_config.set_v41_a6_fp8_from_cache_config(_engine("fp8"))
+    spec = _spec_on(AscendDeviceType.A6, monkeypatch)
+
     assert cache_config.uses_v41_a6_fp8() is True
-    # The 608-byte page is an A6 layout; a 310P fp8 run must keep standard caches.
+    assert spec.head_size == cache_config.MLA_HEAD_DIM + 96
+    assert spec.dtype is torch.uint8
+    assert spec.cache_dtype_str == "a6_fp8_bf16_scale"
+
+
+def test_a5_fp8_keeps_its_own_packed_page(monkeypatch):
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    cache_config.set_v41_a6_fp8_from_cache_config(_engine("fp8"))
+    spec = _spec_on(AscendDeviceType.A5, monkeypatch)
+
+    # A5 packs one bf16 scale per 32 values: 512 + 16 * 2 = 544 bytes.
+    assert cache_config.uses_v41_a6_fp8() is False
+    assert spec.head_size == cache_config.MLA_HEAD_DIM + (cache_config.MLA_HEAD_DIM // 32) * 2
+    assert spec.dtype is torch.uint8
+    assert spec.cache_dtype_str == "a5_mxfp8_bf16_scale"
+
+
+def test_non_packed_profiles_keep_standard_caches(monkeypatch):
+    from vllm_ascend.device.device_op import Ascend310PDeviceAdaptor, BaseDeviceAdaptor
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    cache_config.set_v41_a6_fp8_from_cache_config(_engine("fp8"))
+    spec = _spec_on(AscendDeviceType._310P, monkeypatch)
+
+    assert cache_config.uses_v41_a6_fp8() is False
+    assert spec.head_size == cache_config.MLA_HEAD_DIM
+    assert spec.dtype is torch.bfloat16
     assert BaseDeviceAdaptor.get_dsv41_packed_cache_ops() is None
     assert Ascend310PDeviceAdaptor.get_dsv41_packed_cache_ops() is None
 
