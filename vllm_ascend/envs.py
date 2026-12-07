@@ -72,6 +72,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Policy for mapping offloaded Engram tables into the NPU address space.
+    # "auto": probe once, fall back to a host-only CPU gather when unavailable.
+    # "1": require host UVA, fail fast instead of degrading.
+    # "0": never probe, always use the host-only CPU gather.
+    "VLLM_ASCEND_ENGRAM_HOST_UVA": lambda: os.getenv("VLLM_ASCEND_ENGRAM_HOST_UVA", "auto"),
 }
 
 # end-env-vars-definition

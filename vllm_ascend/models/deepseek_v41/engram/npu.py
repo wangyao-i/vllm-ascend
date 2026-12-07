@@ -7,11 +7,15 @@ head buckets.  With ``EngramConfig.cpu_offload`` the shard stays in host memory:
 ``aclrtHostRegisterV2`` pins it and ``aclrtHostGetDevicePointer`` publishes the
 address the NPU gather kernel reads, so an offloaded table needs neither an H2D
 copy nor a host-side gather.
+
+Hosts that cannot register host memory for device access (A6 without a UB
+address decoder) keep the same table in ordinary host memory instead and read
+it with a host-side gather (``_torch_lookup``): no registration is involved, so
+the fallback costs one device-to-host index copy per lookup.
 """
 
 import ctypes
 import mmap
-import os
 from functools import cache
 from multiprocessing import shared_memory
 from typing import cast
@@ -21,6 +25,7 @@ import torch
 import torch.distributed as dist
 from vllm.logger import logger
 
+from vllm_ascend import envs
 from vllm_ascend.device.device_op import DeviceOperator
 
 SCALE_GROUP = 32
@@ -46,30 +51,53 @@ def host_uva_supported() -> bool:
     ``aclrtHostRegisterV2`` with 507899 even for a 4 KiB buffer, which would
     abort model startup. Probe once and let callers fall back to plain host
     memory with a CPU gather (``_torch_lookup``) instead.
-    """
 
-    if os.environ.get("VLLM_ASCEND_ENGRAM_HOST_UVA", "1").strip() == "0":
-        logger.warning("Engram host UVA disabled by VLLM_ASCEND_ENGRAM_HOST_UVA=0.")
+    ``VLLM_ASCEND_ENGRAM_HOST_UVA`` selects the policy: ``auto`` (default)
+    probes and falls back, ``1`` requires host UVA and raises when the probe
+    fails so a degraded run cannot be mistaken for a working one, and ``0``
+    skips the probe and always uses the host-only gather. Tests can reset the
+    cached answer with ``host_uva_supported.cache_clear()``.
+    """
+    policy = (envs.VLLM_ASCEND_ENGRAM_HOST_UVA or "auto").strip().lower()
+    if policy in ("0", "host-only", "host_only"):
+        logger.warning(
+            "Engram host UVA disabled by VLLM_ASCEND_ENGRAM_HOST_UVA=%s; using the host-only lookup.",
+            policy,
+        )
         return False
-    # Probe the minimal capability (MAPPED only), not ``host_register_flags()``:
-    # on A6 the PINNED hint is rejected with 107000, which would mask a working
-    # MAPPED path and disable host UVA for nothing.
+    require_uva = policy in ("1", "require", "uva")
+
+    def _unsupported(reason: str) -> bool:
+        if require_uva:
+            raise RuntimeError(
+                f"Engram host UVA required but unavailable ({reason}); "
+                "unset VLLM_ASCEND_ENGRAM_HOST_UVA or set it to 0 to use the host-only lookup."
+            )
+        logger.warning("Engram host UVA unavailable (%s); using the host-only lookup.", reason)
+        return False
+
+    # Probe with the flags the real path registers with, so a positive answer
+    # means HostUvaBuffer/SharedUvaBuffer will actually succeed: probing a
+    # subset (MAPPED only) reports support on hosts whose PINNED hint is
+    # rejected, and the failure then surfaces from the allocation instead.
+    flags = DeviceOperator.host_register_flags()
     lib = _host_library()
     alignment = 64 * 1024
     size = 2 << 20
     allocation = ctypes.c_void_p()
-    if lib.aclrtMallocHost(ctypes.byref(allocation), size + alignment - 1, 0):
-        return False
+    rc = lib.aclrtMallocHost(ctypes.byref(allocation), size + alignment - 1, 0)
+    if rc:
+        return _unsupported(f"aclrtMallocHost rc={rc}")
     pointer = ctypes.c_void_p((allocation.value + alignment - 1) // alignment * alignment)
     try:
-        rc = lib.aclrtHostRegisterV2(pointer, size, 0x2)  # ACL_HOST_REG_MAPPED
+        rc = lib.aclrtHostRegisterV2(pointer, size, flags)
         if rc:
-            logger.warning(
-                "Engram host UVA unavailable (aclrtHostRegisterV2 rc=%d); using host-only lookup.",
-                rc,
-            )
-            return False
-        lib.aclrtHostUnregister(pointer)
+            return _unsupported(f"aclrtHostRegisterV2 rc={rc} flags=0x{flags:x}")
+        unregister_rc = lib.aclrtHostUnregister(pointer)
+        if unregister_rc:
+            # The probe itself succeeded; leaking the registration would be a
+            # driver bug, so report it without changing the verdict.
+            logger.warning("aclrtHostUnregister failed after the UVA probe: rc=%d", unregister_rc)
         return True
     finally:
         lib.aclrtFreeHost(allocation)
@@ -382,18 +410,24 @@ class SharedHostBuffer:
         # Fence every mapping (or every failure) before the leader unlinks.
         dist.barrier(group=cpu_group)
         if failures:
+            # close() drops self.shm, so remember the handle for the leader.
+            shm = self.shm
             self.close()
             if group.rank_in_group == 0:
-                self._unlink()
+                self._unlink(shm)
             raise RuntimeError(f"Engram shared host-memory initialization failed: {failures}")
         if group.rank_in_group == 0:
             self._unlink()
 
-    def _unlink(self) -> None:
+    def _unlink(self, shm: shared_memory.SharedMemory | None = None) -> None:
+        """Unlink the segment, also when ``close()`` already dropped the handle."""
+        target = shm if shm is not None else self.shm
+        if target is None:
+            return
         try:
-            shm = self.shm
-            if shm is not None:
-                shm.unlink()
+            target.unlink()
+        except FileNotFoundError:
+            pass
         except OSError as exc:
             logger.warning("Engram shared host backing unlink failed: %s", exc)
 
@@ -478,21 +512,27 @@ class SharedUvaBuffer:
         # Fence every mapping (or every failure) before the leader unlinks.
         dist.barrier(group=cpu_group)
         if failures:
+            # close() drops self.shm, so remember the handle for the leader.
+            shm = self.shm
             try:
                 self.close()
             except RuntimeError as exc:  # a rank that did register still owes it
                 failures = f"{failures}; release failed: {exc}"
             if group.rank_in_group == 0:
-                self._unlink()
+                self._unlink(shm)
             raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
         if group.rank_in_group == 0:
             self._unlink()
 
-    def _unlink(self) -> None:
+    def _unlink(self, shm: shared_memory.SharedMemory | None = None) -> None:
+        """Unlink the segment, also when ``close()`` already dropped the handle."""
+        target = shm if shm is not None else self.shm
+        if target is None:
+            return
         try:
-            shm = self.shm
-            if shm is not None:
-                shm.unlink()
+            target.unlink()
+        except FileNotFoundError:
+            pass
         except OSError as exc:
             logger.warning("Engram shared backing unlink failed: %s", exc)
 

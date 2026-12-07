@@ -37,8 +37,8 @@ from .npu import (
     SharedHostBuffer,
     SharedUvaBuffer,
     gather_dequantize_engram_int8,
-    host_uva_supported,
     gather_dequantize_host_uva,
+    host_uva_supported,
     quantize_engram_rows,
 )
 from .parallel import (
@@ -464,7 +464,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
 
 def _torch_lookup(embed: AscendParallelEngramEmbedding, indices, out) -> None:
-    """CPU reference used by tests and bring-up without a device table."""
+    """CPU gather used by tests and by hosts whose table cannot live on or be
+
+    mapped into the device (A6 without host UVA).  ``indices`` is moved to the
+    CPU first, so every call costs one device-to-host copy: this is the
+    compatibility path, not an equal-performance alternative to the NPU gather.
+    """
     heads = embed.part_n_hash_cols
     # Host-only tables live on the CPU, so the index must join them there;
     # an NPU index tensor cannot index a CPU table (index_select raises).
