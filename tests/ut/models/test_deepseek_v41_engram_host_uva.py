@@ -6,9 +6,13 @@ import pytest
 
 pytest.importorskip("torch_npu", reason="vllm_ascend requires torch_npu")
 
+from vllm_ascend.device import device_op
 from vllm_ascend.models.deepseek_v41.engram import npu
 
-REGISTER_FLAGS = 0x3  # MAPPED | PINNED, as the base adaptor asks for
+# The flags the real path registers with: MAPPED | PINNED, not a made-up 0x3.
+# A6 measures 0x10000002 (see ``npu.host_uva_supported``), and the whole point of
+# the probe is to exercise the same flag combination the allocation will use.
+REGISTER_FLAGS = device_op.ACL_HOST_REG_MAPPED | device_op.ACL_HOST_REG_PINNED
 
 
 class _FakeLib:
@@ -116,3 +120,49 @@ def test_release_failure_keeps_the_buffer_allocated(monkeypatch):
     assert npu.host_uva_supported() is True
     # The driver still owns the registration, so freeing would be undefined.
     assert lib.freed == 0
+
+
+def test_probe_uses_the_same_flags_as_the_real_registration():
+    """0x3 would probe a combination the allocator never uses."""
+    assert REGISTER_FLAGS == device_op.ACL_HOST_REG_MAPPED | device_op.ACL_HOST_REG_PINNED
+    assert REGISTER_FLAGS == 0x10000002
+    assert device_op.A6DeviceAdaptor.host_register_flags() == REGISTER_FLAGS
+
+
+def test_shared_host_buffer_maps_and_releases_the_segment(monkeypatch):
+    """The DP-shared host backing is created, mapped and unlinked exactly once."""
+    from multiprocessing import shared_memory
+
+    import torch
+    import torch.distributed as dist
+
+    class _Group:
+        world_size = 1
+        rank_in_group = 0
+        cpu_group = object()
+
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(dist, "broadcast_object_list", lambda payload, src, group: None)
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out, value, group: out.__setitem__(0, value),
+    )
+    monkeypatch.setattr(dist, "barrier", lambda group: None)
+
+    buffer = npu.SharedHostBuffer((8, 16), torch.bfloat16, _Group())
+    try:
+        assert buffer.size == 8 * 16 * 2
+        assert buffer.tensor.shape == (8, 16)
+        assert buffer.tensor.dtype is torch.bfloat16
+        buffer.tensor.fill_(1.0)
+        assert float(buffer.tensor[0, 0]) == 1.0
+        name = buffer.shm.name
+        # The leader unlinks right after every rank attached: no stray segment.
+        with pytest.raises(FileNotFoundError):
+            shared_memory.SharedMemory(name=name)
+    finally:
+        buffer.close()
+    assert buffer.tensor is None
+    assert buffer.shm is None
+    buffer.close()  # idempotent

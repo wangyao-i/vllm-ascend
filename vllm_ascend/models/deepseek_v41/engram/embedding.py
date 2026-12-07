@@ -141,6 +141,37 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             return self.tp_size, get_tensor_model_parallel_rank()
         return self.tp_size * self.dp_size, engram_head_shard_rank()
 
+    def _agree_on_host_uva(self, supported: bool) -> bool:
+        """One UVA verdict for every rank that shares this table.
+
+        The probe runs per process, so replicas could otherwise split -- one
+        mapping host memory and reading it through the device, the other
+        gathering on the CPU -- and the *same* shared range would be consumed
+        through two different paths. ``auto`` means "use UVA when the group
+        can": a single failure drops the whole group to the host-only lookup.
+        """
+        group = self._shared_group
+        if group is None:
+            return supported
+        verdicts: list[bool | None] = [None] * group.world_size
+        dist.all_gather_object(verdicts, supported, group=group.cpu_group)
+        if any(verdict is None for verdict in verdicts):
+            raise RuntimeError(f"Engram host UVA probe did not reach every rank: {verdicts}")
+        if all(verdicts):
+            return True
+        if supported:
+            logger.warning(
+                "Engram host UVA unavailable on another rank (%s); using the host-only lookup on every rank.",
+                verdicts,
+            )
+        return False
+
+    @staticmethod
+    def _empty_parameter_like(param: nn.Parameter) -> nn.Parameter:
+        # CPU placeholders, exactly like the release path always used: the
+        # offloaded range is gone, so there is nothing to keep on the device.
+        return nn.Parameter(torch.empty(0, dtype=param.dtype, device="cpu"), requires_grad=False)
+
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         codes_shape = (self.part_num_embeddings, self.dim)
         scales_shape = (self.part_num_embeddings, self.dim // self.block_size)
@@ -155,7 +186,17 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
                 torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
             )
-        if not host_uva_supported():
+        probe_error = None
+        try:
+            supported = host_uva_supported()
+        except RuntimeError as exc:
+            # ``VLLM_ASCEND_ENGRAM_HOST_UVA=1`` fails the probe on this rank.
+            # Enter the group vote anyway: raising here while the peers block in
+            # the collective would hang startup instead of reporting the reason.
+            supported, probe_error = False, exc
+        if not self._agree_on_host_uva(supported):
+            if probe_error is not None:
+                raise probe_error
             # No UB address decoder on this platform: keep the table in plain
             # host memory. ``lookup`` then gathers on the CPU (``_torch_lookup``)
             # and copies the decoded rows over, so cpu_offload still works even
@@ -209,55 +250,47 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
     def close_host_offload(self) -> None:
         """Release the registered host ranges (shutdown / reload path).
 
-        The parameters alias the host range, so a released buffer has to take
-        its alias with it: otherwise a later reader follows a live tensor into
-        unmapped memory.  Each buffer and its own alias are dropped together,
-        and only after that buffer's close succeeded, so a failed unregister
-        stays retryable and a half-finished release never leaves a live
-        parameter pointing at memory the other buffer has already freed.
+        A parameter aliases the host range, so the alias has to go *before* the
+        range is unmapped: closing first leaves a live parameter pointing into
+        memory that is about to be freed, and any later reader would follow it
+        into unmapped pages. The alias is therefore swapped for an empty
+        placeholder first, then the buffer closes, and a failed close restores
+        the alias so the release stays retryable.
         """
-        if self._codes_host is not None or self._scales_host is not None:
-            for name in ("_codes_host", "_scales_host"):
-                buffer = getattr(self, name)
-                if buffer is not None:
-                    buffer.close()
-                    setattr(self, name, None)
-            self.weight = nn.Parameter(torch.empty(0, dtype=self.weight.dtype, device="cpu"), requires_grad=False)
-            if self.weight_scale_inv is not None:
-                self.weight_scale_inv = nn.Parameter(
-                    torch.empty(0, dtype=self.weight_scale_inv.dtype, device="cpu"),
-                    requires_grad=False,
-                )
-            return
-        if self._codes_uva is None and self.weight.device.type == "cpu":
-            # Host-only fallback owns its tensors directly; drop them so a
-            # reload does not keep a whole offloaded table alive.
-            self.weight = nn.Parameter(torch.empty(0, dtype=self.weight.dtype, device="cpu"), requires_grad=False)
-            if self.weight_scale_inv is not None:
-                self.weight_scale_inv = nn.Parameter(
-                    torch.empty(0, dtype=self.weight_scale_inv.dtype, device="cpu"),
-                    requires_grad=False,
-                )
-            return
         aliases = {
+            "_codes_host": "weight",
+            "_scales_host": "weight_scale_inv",
             "_codes_uva": "weight",
             "_scales_uva": "weight_scale_inv",
         }
-        for name, alias in aliases.items():
-            buffer = getattr(self, name)
-            if buffer is None:
-                continue
-            buffer.close()
-            setattr(self, name, None)
+        owned = [(name, alias) for name, alias in aliases.items() if getattr(self, name) is not None]
+        if not owned:
+            # Host-only fallback without a sharing group owns plain tensors.
+            self._reset_offloaded_parameters()
+            return
+        dropped: list[tuple[str, nn.Parameter]] = []
+        for _name, alias in owned:
             param = getattr(self, alias)
-            setattr(
-                self,
-                alias,
-                nn.Parameter(
-                    torch.empty(0, dtype=param.dtype, device=param.device),
-                    requires_grad=False,
-                ),
-            )
+            if param is not None:
+                setattr(self, alias, self._empty_parameter_like(param))
+                dropped.append((alias, param))
+        try:
+            for name, _alias in owned:
+                buffer = getattr(self, name)
+                buffer.close()
+                setattr(self, name, None)
+        except Exception:
+            for alias, param in dropped:
+                setattr(self, alias, param)
+            raise
+        self._reset_offloaded_parameters()
+
+    def _reset_offloaded_parameters(self) -> None:
+        """Replace the offloaded parameters with empty CPU placeholders."""
+        for name in ("weight", "weight_scale_inv"):
+            param = getattr(self, name)
+            if param is not None:
+                setattr(self, name, self._empty_parameter_like(param))
 
     def bind_checkpoint(self, model_path, key: str) -> None:
         """Use parameter callbacks while retaining the indexed shard reader.
