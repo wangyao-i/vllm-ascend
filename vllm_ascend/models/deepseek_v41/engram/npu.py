@@ -52,6 +52,14 @@ def host_uva_supported() -> bool:
     abort model startup. Probe once and let callers fall back to plain host
     memory with a CPU gather (``_torch_lookup``) instead.
 
+    Measured on A6 with the flags below (``MAPPED|PINNED`` = 0x10000002):
+    ``MAPPED`` alone returns 507899, ``PINNED`` alone registers but
+    ``aclrtHostGetDevicePointer`` returns 107000, and the combined flags return
+    107000 as well. No flag combination therefore yields a usable device
+    pointer on A6, so the fallback is triggered by "this host has no working
+    host UVA", not by a bad flag choice, and the probe has to check the device
+    pointer too: a registration alone is not enough.
+
     ``VLLM_ASCEND_ENGRAM_HOST_UVA`` selects the policy: ``auto`` (default)
     probes and falls back, ``1`` requires host UVA and raises when the probe
     fails so a degraded run cannot be mistaken for a working one, and ``0``
@@ -89,18 +97,34 @@ def host_uva_supported() -> bool:
     if rc:
         return _unsupported(f"aclrtMallocHost rc={rc}")
     pointer = ctypes.c_void_p((allocation.value + alignment - 1) // alignment * alignment)
+    registered = False
     try:
         rc = lib.aclrtHostRegisterV2(pointer, size, flags)
         if rc:
             return _unsupported(f"aclrtHostRegisterV2 rc={rc} flags=0x{flags:x}")
-        unregister_rc = lib.aclrtHostUnregister(pointer)
-        if unregister_rc:
-            # The probe itself succeeded; leaking the registration would be a
-            # driver bug, so report it without changing the verdict.
-            logger.warning("aclrtHostUnregister failed after the UVA probe: rc=%d", unregister_rc)
+        registered = True
+        # Both real paths need the device address next (``HostUvaBuffer`` and
+        # ``SharedUvaBuffer``), and A6 registers PINNED memory but then fails
+        # exactly here, so a registration-only probe would lie.
+        address = ctypes.c_void_p()
+        rc = lib.aclrtHostGetDevicePointer(pointer, ctypes.byref(address), 0)
+        if rc:
+            return _unsupported(f"aclrtHostGetDevicePointer rc={rc} flags=0x{flags:x}")
         return True
     finally:
-        lib.aclrtFreeHost(allocation)
+        may_free = True
+        if registered:
+            unregister_rc = lib.aclrtHostUnregister(pointer)
+            if unregister_rc:
+                # Freeing memory the driver still has registered is undefined,
+                # so leak the 2 MiB buffer and report both steps: the verdict
+                # is already decided above.
+                may_free = False
+                logger.warning("aclrtHostUnregister failed after the UVA probe: rc=%d", unregister_rc)
+        if may_free:
+            free_rc = lib.aclrtFreeHost(allocation)
+            if free_rc:
+                logger.warning("aclrtFreeHost failed while releasing the UVA probe buffer: rc=%d", free_rc)
 
 
 def engram_cpu_offload(vllm_config) -> bool:

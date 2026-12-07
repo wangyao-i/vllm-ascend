@@ -473,7 +473,9 @@ def _torch_lookup(embed: AscendParallelEngramEmbedding, indices, out) -> None:
     heads = embed.part_n_hash_cols
     # Host-only tables live on the CPU, so the index must join them there;
     # an NPU index tensor cannot index a CPU table (index_select raises).
-    columns = indices[:, embed.head_start : embed.head_start + heads].long().cpu()
+    # Convert after the copy: the hash ids are int32 on the device, so
+    # ``.cpu().long()`` moves 4 B per element instead of 8 B.
+    columns = indices[:, embed.head_start : embed.head_start + heads].cpu().long()
     owned = (columns >= embed.vocab_start_idx) & (columns < embed.vocab_end_idx)
     local = torch.where(owned, columns - embed.vocab_start_idx, 0).reshape(-1)
     # CPU index_select does not implement all float8 dtypes.
