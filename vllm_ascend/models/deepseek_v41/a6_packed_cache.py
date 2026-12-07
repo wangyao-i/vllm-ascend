@@ -7,21 +7,20 @@ Validated end to end: ``kv_compress_epilog(quant_mode="fp8_bf16", group=64)``
 writes the page and ``mixed_quant_sparse_flash_mla_fp8`` reads it back; with the
 sink suppressed the op returns V bit-for-bit (ratio 1.0000).
 
-Enabled only when ``V41_A6_FP8=1`` so the A5 packed path and the A6 bf16 path
+Enabled only for an fp8 ``--kv-cache-dtype`` so the A5 packed path and the A6 bf16 path
 stay untouched by default.
 """
 
 from __future__ import annotations
 
-import os
-
 import torch
 
+from vllm_ascend import envs
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import (
     MixedQuantPackedCacheOps,
 )
 
-_ROPE_HEAD_DIM = int(os.environ.get("V41_ROPE_HEAD_DIM", "64"))  # DSv4 家族 qk_rope_head_dim
+_ROPE_HEAD_DIM = int(envs.V41_ROPE_HEAD_DIM)  # DSv4 家族 qk_rope_head_dim，默认 64
 
 
 def _page_view_fp8(t: torch.Tensor | None) -> torch.Tensor | None:

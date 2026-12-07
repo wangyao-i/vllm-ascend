@@ -1878,6 +1878,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        # ``requires_uncompiled_fallback`` resolves the ops right below, so the
+        # cache layout has to be recorded first: otherwise the answer is still
+        # "not decided yet" and every layer disagrees with this flag later.
+        set_v41_a6_fp8_from_cache_config(getattr(vllm_config, "cache_config", None))
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.

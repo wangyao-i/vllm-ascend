@@ -331,12 +331,14 @@ def _sk_cache_store_supported() -> bool:
     The kernel library is built for one SoC family, so a stack without the
     contract has no kernel for it and the call fails instead of falling back.
     """
-    import os
+    from vllm_ascend.models.deepseek_v41.cache_config import uses_v41_a6_fp8
 
-    if os.environ.get("V41_A6_FP8") == "1":
+    if uses_v41_a6_fp8():
         # A6: the A5-built SK kernel rejects the packed fp8 index-cache store
         # (aclnnInplaceCopy 561103). Fall back to the stride-aware Triton writer
-        # that the V4 cache path already runs on this stack.
+        # that the V4 cache path already runs on this stack.  This has to follow
+        # the same gate as the page layout, otherwise a dtype-driven run with the
+        # env unset picks the kernel and fails on the store.
         return False
     return get_current_hardware_profile().supports(HardwareCapability.SCATTER_ND_CACHE_STORE)
 

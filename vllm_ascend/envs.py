@@ -77,6 +77,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # "1": require host UVA, fail fast instead of degrading.
     # "0": never probe, always use the host-only CPU gather.
     "VLLM_ASCEND_ENGRAM_HOST_UVA": lambda: os.getenv("VLLM_ASCEND_ENGRAM_HOST_UVA", "auto"),
+    # Head dim of the packed rope plane for the A6 fp8 page (default 64).
+    "V41_ROPE_HEAD_DIM": lambda: os.getenv("V41_ROPE_HEAD_DIM", "64"),
 }
 
 # end-env-vars-definition

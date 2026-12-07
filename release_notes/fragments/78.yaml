@@ -4,8 +4,14 @@ entries:
     text: >-
       The A6 (Ascend960DT) fp8 packed KV cache for DeepSeek-V4.1 is now selected by an fp8
       --kv-cache-dtype instead of requiring V41_A6_FP8=1; users no longer need to export the
-      switch, which is kept as an explicit override. The A6 page stays an A6-only layout: the
-      608-byte page is chosen by the A6 adaptor, so other profiles keep standard caches whatever
-      their KV cache dtype is.
+      switch, which has been removed. The A6 page stays an A6-only layout: the 608-byte page is
+      chosen by the A6 adaptor, so other profiles keep standard caches whatever their KV cache
+      dtype is.
+    model: deepseek-v4.1
+    hardware: [A6]
+  - category: breaking
+    text: >-
+      Removed the V41_A6_FP8 switch; the A6 608-byte packed KV page is now selected only by
+      --kv-cache-dtype, and every consumer reads that one decision.
     model: deepseek-v4.1
     hardware: [A6]

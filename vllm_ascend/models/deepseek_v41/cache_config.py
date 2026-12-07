@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 layer-outermost cache placement and allocation."""
 
-import os
 from dataclasses import replace
 
 import torch
 from vllm.config import VllmConfig
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     KVCacheConfig,
@@ -63,27 +63,28 @@ def indexer_fp8_cache_contract() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.POOL_KEY_INDEXER_FP8)
 
 
-# Engine-decided default for the A6 608-byte fp8 page path. ``None`` means
-# "not decided yet" and falls back to the legacy V41_A6_FP8 switch.
-_FORCED_A6_FP8: bool | None = None
+# Engine decision for the A6 608-byte fp8 page path. ``None`` means "not decided
+# yet"; ``--kv-cache-dtype`` is the only input, there is no env override.
+_A6_FP8_DECIDED: bool | None = None
 
 
 def set_v41_a6_fp8_enabled(enabled: bool) -> None:
-    """Record the engine's decision (derived from --kv-cache-dtype).
+    """Record the engine's decision (derived from ``--kv-cache-dtype``).
 
     A6 speaks a 608-byte fp8 page, so the packed backend is the correct one
-    exactly when the main KV cache is fp8. Explicit V41_A6_FP8=0/1 still wins
-    so bring-up can force either branch.
+    exactly when the main KV cache is fp8. The dtype is the single source of
+    truth: an out-of-band switch would let the page and the cache disagree.
     """
-    global _FORCED_A6_FP8
-    if os.environ.get("V41_A6_FP8") in ("0", "1"):
-        return
-    _FORCED_A6_FP8 = bool(enabled)
+    global _A6_FP8_DECIDED
+    _A6_FP8_DECIDED = bool(enabled)
 
 
-# KV cache dtypes that A6 pages with the 608-byte fp8 layout. ``mxfp8`` is a
-# packed 8-bit format as well and shares the delivered epilogue operators.
-_A6_PACKED_KV_DTYPES = ("fp8", "mxfp8")
+# KV cache dtypes that A6 pages with the 608-byte layout. Every ``fp8*`` flavour
+# (e4m3 / e5m2 / inc) is re-paged as E4M3 values with 7 bf16 scales per 64, i.e.
+# exactly ``cache_dtype == "a6_fp8_bf16_scale"``. ``mxfp8`` is deliberately NOT
+# matched: elsewhere it means E8M0 block scales over 512-token blocks, which has
+# no Ascend implementation, so re-paging it would silently change the meaning.
+_A6_PACKED_KV_DTYPE_PREFIX = "fp8"
 
 
 def set_v41_a6_fp8_from_cache_config(cache_config) -> None:
@@ -95,16 +96,17 @@ def set_v41_a6_fp8_from_cache_config(cache_config) -> None:
     if cache_config is None:
         return
     dtype = str(getattr(cache_config, "cache_dtype", "") or "").lower()
-    set_v41_a6_fp8_enabled(dtype.startswith(_A6_PACKED_KV_DTYPES))
+    if dtype.startswith("mxfp8"):
+        logger.warning(
+            "KV cache dtype %r has no Ascend packed implementation; keeping the default cache layout.",
+            dtype,
+        )
+    set_v41_a6_fp8_enabled(dtype.startswith(_A6_PACKED_KV_DTYPE_PREFIX))
 
 
 def uses_v41_a6_fp8() -> bool:
-    """A6 608-byte fp8 KV pages: engine dtype decides, env overrides."""
-    if os.environ.get("V41_A6_FP8") in ("0", "1"):
-        return os.environ["V41_A6_FP8"] == "1"
-    if _FORCED_A6_FP8 is not None:
-        return _FORCED_A6_FP8
-    return False
+    """A6 608-byte fp8 KV pages: the engine's dtype decides, nothing else."""
+    return bool(_A6_FP8_DECIDED)
 
 
 def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
