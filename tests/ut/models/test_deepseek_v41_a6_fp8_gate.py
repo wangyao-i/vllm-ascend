@@ -74,9 +74,9 @@ def test_fallback_flag_decides_before_it_is_read(monkeypatch):
 
     from vllm_ascend.models.deepseek_v41 import model as model_module
 
-    source = inspect.getsource(model_module)
-    decide = source.index("set_v41_a6_fp8_from_cache_config(getattr(vllm_config")
-    read = source.index("self.requires_uncompiled_fallback = DeviceOperator.get_dsv41_packed_cache_ops()")
+    wrapper = inspect.getsource(model_module.AscendDeepseekV41LLMForCausalLM.__init__)
+    decide = wrapper.index("set_v41_a6_fp8_from_cache_config(")
+    read = wrapper.index("self.requires_uncompiled_fallback")
     assert decide < read
 
 
