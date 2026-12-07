@@ -158,11 +158,13 @@ def test_shared_host_buffer_maps_and_releases_the_segment(monkeypatch):
         buffer.tensor.fill_(1.0)
         assert float(buffer.tensor[0, 0]) == 1.0
         name = buffer.shm.name
-        # The leader unlinks right after every rank attached: no stray segment.
-        with pytest.raises(FileNotFoundError):
-            shared_memory.SharedMemory(name=name)
     finally:
         buffer.close()
     assert buffer.tensor is None
     assert buffer.shm is None
     buffer.close()  # idempotent
+    # The leader unlinked the segment, so it cannot be reopened once the mapping
+    # is gone. Asserting this while the creator still maps it is not portable:
+    # some platforms keep the name resolvable until the last close.
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=name)

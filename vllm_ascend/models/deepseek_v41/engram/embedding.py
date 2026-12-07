@@ -141,22 +141,33 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             return self.tp_size, get_tensor_model_parallel_rank()
         return self.tp_size * self.dp_size, engram_head_shard_rank()
 
-    def _agree_on_host_uva(self, supported: bool) -> bool:
-        """One UVA verdict for every rank that shares this table.
+    def _agree_on_host_uva(self, supported: bool, probe_error: Exception | None) -> bool:
+        """One UVA verdict -- and one failure -- for every rank sharing this table.
 
         The probe runs per process, so replicas could otherwise split -- one
         mapping host memory and reading it through the device, the other
         gathering on the CPU -- and the *same* shared range would be consumed
         through two different paths. ``auto`` means "use UVA when the group
         can": a single failure drops the whole group to the host-only lookup.
+        A required-but-unavailable probe fails the whole group instead of just
+        the rank that noticed it, otherwise its peers would continue into the
+        next collective and block there.
         """
         group = self._shared_group
         if group is None:
+            if probe_error is not None:
+                raise probe_error
             return supported
-        verdicts: list[bool | None] = [None] * group.world_size
-        dist.all_gather_object(verdicts, supported, group=group.cpu_group)
-        if any(verdict is None for verdict in verdicts):
-            raise RuntimeError(f"Engram host UVA probe did not reach every rank: {verdicts}")
+        error = None if probe_error is None else f"{type(probe_error).__name__}: {probe_error}"
+        answers = [None] * group.world_size
+        dist.all_gather_object(answers, (supported, error), group=group.cpu_group)
+        if any(answer is None for answer in answers):
+            raise RuntimeError(f"Engram host UVA probe did not reach every rank: {answers}")
+        failures = {rank: answer[1] for rank, answer in enumerate(answers) if answer[1]}
+        if failures:
+            detail = "; ".join(f"rank {rank}: {text}" for rank, text in sorted(failures.items()))
+            raise RuntimeError(f"Engram host UVA probe failed on the sharing group: {detail}")
+        verdicts = [answer[0] for answer in answers]
         if all(verdicts):
             return True
         if supported:
@@ -194,9 +205,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             # Enter the group vote anyway: raising here while the peers block in
             # the collective would hang startup instead of reporting the reason.
             supported, probe_error = False, exc
-        if not self._agree_on_host_uva(supported):
-            if probe_error is not None:
-                raise probe_error
+        if not self._agree_on_host_uva(supported, probe_error):
             # No UB address decoder on this platform: keep the table in plain
             # host memory. ``lookup`` then gathers on the CPU (``_torch_lookup``)
             # and copies the decoded rows over, so cpu_offload still works even
@@ -254,8 +263,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         range is unmapped: closing first leaves a live parameter pointing into
         memory that is about to be freed, and any later reader would follow it
         into unmapped pages. The alias is therefore swapped for an empty
-        placeholder first, then the buffer closes, and a failed close restores
-        the alias so the release stays retryable.
+        placeholder first, then that buffer closes, and a failed close restores
+        *only that buffer's* alias so the release stays retryable without
+        resurrecting an already-released range.
+
+        A table that was never offloaded is left alone: clearing it here would
+        silently drop a live device table on any stray call.
         """
         aliases = {
             "_codes_host": "weight",
@@ -265,24 +278,25 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         }
         owned = [(name, alias) for name, alias in aliases.items() if getattr(self, name) is not None]
         if not owned:
-            # Host-only fallback without a sharing group owns plain tensors.
-            self._reset_offloaded_parameters()
+            # Only a table that actually lives in host memory is ours to clear:
+            # a device-resident table must survive a stray shutdown() call.
+            if self.weight is not None and self.weight.device.type == "cpu":
+                self._reset_offloaded_parameters()
             return
-        dropped: list[tuple[str, nn.Parameter]] = []
-        for _name, alias in owned:
+        for name, alias in owned:
             param = getattr(self, alias)
             if param is not None:
                 setattr(self, alias, self._empty_parameter_like(param))
-                dropped.append((alias, param))
-        try:
-            for name, _alias in owned:
-                buffer = getattr(self, name)
-                buffer.close()
-                setattr(self, name, None)
-        except Exception:
-            for alias, param in dropped:
-                setattr(self, alias, param)
-            raise
+            try:
+                getattr(self, name).close()
+            except Exception:
+                # Restore only THIS buffer's alias. An earlier buffer is already
+                # closed, so restoring its alias would point at unmapped memory --
+                # exactly the state this method must never leave behind.
+                if param is not None:
+                    setattr(self, alias, param)
+                raise
+            setattr(self, name, None)
         self._reset_offloaded_parameters()
 
     def _reset_offloaded_parameters(self) -> None:
