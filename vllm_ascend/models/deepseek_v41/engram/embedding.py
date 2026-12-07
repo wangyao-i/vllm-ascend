@@ -34,8 +34,10 @@ from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
 from .npu import (
     HostUvaBuffer,
+    SharedHostBuffer,
     SharedUvaBuffer,
     gather_dequantize_engram_int8,
+    host_uva_supported,
     gather_dequantize_host_uva,
     quantize_engram_rows,
 )
@@ -87,6 +89,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             self.dp_size = max(get_engram_dp_size(), 1)
         self._codes_uva: HostUvaBuffer | SharedUvaBuffer | None = None
         self._scales_uva: HostUvaBuffer | SharedUvaBuffer | None = None
+        self._codes_host: SharedHostBuffer | None = None
+        self._scales_host: SharedHostBuffer | None = None
         # The upstream constructor queries CUDA properties; keep its parameter
         # contract with Ascend storage and device allocation.
         nn.Module.__init__(self)
@@ -151,6 +155,38 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
                 torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
             )
+        if not host_uva_supported():
+            # No UB address decoder on this platform: keep the table in plain
+            # host memory. ``lookup`` then gathers on the CPU (``_torch_lookup``)
+            # and copies the decoded rows over, so cpu_offload still works even
+            # though the NPU cannot address host memory directly here.
+            logger.info(
+                "Engram host-only offload (no UVA): %d rows x %d",
+                self.part_num_embeddings,
+                self.dim,
+            )
+            if self._shared_group is not None:
+                # DP replicas hold the same shard, so back it with ONE shared
+                # range instead of a private copy per rank.  Only the group
+                # leader writes it (``load_checkpoint``), the others read it.
+                self._codes_host = SharedHostBuffer(codes_shape, self.storage_dtype, self._shared_group)
+                if quantized:
+                    self._scales_host = SharedHostBuffer(scales_shape, self.scale_dtype, self._shared_group)
+                logger.info(
+                    "Engram host-only offload shared by %d DP ranks: %d rows x %d, %.2f GiB total",
+                    self._shared_group.world_size,
+                    self.part_num_embeddings,
+                    self.dim,
+                    self._codes_host.size / 1024**3,
+                )
+                return (
+                    self._codes_host.tensor,
+                    self._scales_host.tensor if self._scales_host is not None else None,
+                )
+            return (
+                torch.zeros(codes_shape, dtype=self.storage_dtype, device="cpu"),
+                torch.zeros(scales_shape, dtype=self.scale_dtype, device="cpu") if quantized else None,
+            )
         if self._shared_group is not None:
             # One physical copy of the mapped range, registered by each
             # rank in the sharing group.
@@ -180,6 +216,29 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         stays retryable and a half-finished release never leaves a live
         parameter pointing at memory the other buffer has already freed.
         """
+        if self._codes_host is not None or self._scales_host is not None:
+            for name in ("_codes_host", "_scales_host"):
+                buffer = getattr(self, name)
+                if buffer is not None:
+                    buffer.close()
+                    setattr(self, name, None)
+            self.weight = nn.Parameter(torch.empty(0, dtype=self.weight.dtype, device="cpu"), requires_grad=False)
+            if self.weight_scale_inv is not None:
+                self.weight_scale_inv = nn.Parameter(
+                    torch.empty(0, dtype=self.weight_scale_inv.dtype, device="cpu"),
+                    requires_grad=False,
+                )
+            return
+        if self._codes_uva is None and self.weight.device.type == "cpu":
+            # Host-only fallback owns its tensors directly; drop them so a
+            # reload does not keep a whole offloaded table alive.
+            self.weight = nn.Parameter(torch.empty(0, dtype=self.weight.dtype, device="cpu"), requires_grad=False)
+            if self.weight_scale_inv is not None:
+                self.weight_scale_inv = nn.Parameter(
+                    torch.empty(0, dtype=self.weight_scale_inv.dtype, device="cpu"),
+                    requires_grad=False,
+                )
+            return
         aliases = {
             "_codes_uva": "weight",
             "_scales_uva": "weight_scale_inv",
@@ -407,7 +466,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 def _torch_lookup(embed: AscendParallelEngramEmbedding, indices, out) -> None:
     """CPU reference used by tests and bring-up without a device table."""
     heads = embed.part_n_hash_cols
-    columns = indices[:, embed.head_start : embed.head_start + heads].long()
+    # Host-only tables live on the CPU, so the index must join them there;
+    # an NPU index tensor cannot index a CPU table (index_select raises).
+    columns = indices[:, embed.head_start : embed.head_start + heads].long().cpu()
     owned = (columns >= embed.vocab_start_idx) & (columns < embed.vocab_end_idx)
     local = torch.where(owned, columns - embed.vocab_start_idx, 0).reshape(-1)
     # CPU index_select does not implement all float8 dtypes.

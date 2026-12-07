@@ -11,6 +11,7 @@ copy nor a host-side gather.
 
 import ctypes
 import mmap
+import os
 from functools import cache
 from multiprocessing import shared_memory
 from typing import cast
@@ -35,6 +36,43 @@ def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
         cast(mmap.mmap, shm.buf.obj).madvise(mmap.MADV_HUGEPAGE, 0, size)
     except (AttributeError, OSError) as exc:
         logger.warning("madvise(MADV_HUGEPAGE) failed for shared Engram: %s", exc)
+
+
+@cache
+def host_uva_supported() -> bool:
+    """Whether host memory can be registered for NPU direct access on this host.
+
+    A6 (Ascend960DT over UB) without a configured UB address decoder fails
+    ``aclrtHostRegisterV2`` with 507899 even for a 4 KiB buffer, which would
+    abort model startup. Probe once and let callers fall back to plain host
+    memory with a CPU gather (``_torch_lookup``) instead.
+    """
+
+    if os.environ.get("VLLM_ASCEND_ENGRAM_HOST_UVA", "1").strip() == "0":
+        logger.warning("Engram host UVA disabled by VLLM_ASCEND_ENGRAM_HOST_UVA=0.")
+        return False
+    # Probe the minimal capability (MAPPED only), not ``host_register_flags()``:
+    # on A6 the PINNED hint is rejected with 107000, which would mask a working
+    # MAPPED path and disable host UVA for nothing.
+    lib = _host_library()
+    alignment = 64 * 1024
+    size = 2 << 20
+    allocation = ctypes.c_void_p()
+    if lib.aclrtMallocHost(ctypes.byref(allocation), size + alignment - 1, 0):
+        return False
+    pointer = ctypes.c_void_p((allocation.value + alignment - 1) // alignment * alignment)
+    try:
+        rc = lib.aclrtHostRegisterV2(pointer, size, 0x2)  # ACL_HOST_REG_MAPPED
+        if rc:
+            logger.warning(
+                "Engram host UVA unavailable (aclrtHostRegisterV2 rc=%d); using host-only lookup.",
+                rc,
+            )
+            return False
+        lib.aclrtHostUnregister(pointer)
+        return True
+    finally:
+        lib.aclrtFreeHost(allocation)
 
 
 def engram_cpu_offload(vllm_config) -> bool:
@@ -283,6 +321,88 @@ def gather_dequantize_host_uva(
         num_warps=4,
     )
     return output
+
+
+class SharedHostBuffer:
+    """One host range shared by every rank of a node-local group, no UVA.
+
+    A6 cannot register host memory for device access (``aclrtHostRegisterV2``
+    fails with 507899), so the table is read by a CPU gather.  The table is
+    still a single physical copy: the leader creates the segment, every rank
+    attaches it, and the leader unlinks it once all ranks have attached.
+    Unlike :class:`SharedUvaBuffer` nothing is registered with CANN, so the
+    mapped range is ordinary (hugepage-advised) shared memory and the CPU
+    gather reads it directly.
+    """
+
+    def __init__(self, shape, dtype, group):
+        self.group = group
+        rows = int(shape[0])
+        row_elements = int(torch.Size(shape[1:]).numel())
+        self.row_bytes = row_elements * torch.empty((), dtype=dtype).element_size()
+        size = rows * self.row_bytes
+        self.size = size
+        self.shm = None
+        self.tensor = None
+
+        cpu_group = group.cpu_group
+        leader = dist.get_global_rank(cpu_group, 0)
+        payload: list[str | None] = [None]
+        if group.rank_in_group == 0:
+            try:
+                self.shm = shared_memory.SharedMemory(create=True, size=size)
+                payload = [self.shm.name]
+            except Exception as exc:  # noqa: BLE001 - reported to the group
+                if self.shm is not None:
+                    self.shm.unlink()
+                    self.shm.close()
+                    self.shm = None
+                payload = [f"ERROR: {type(exc).__name__}: {exc}"]
+        dist.broadcast_object_list(payload, src=leader, group=cpu_group)
+        name = payload[0]
+        if name is None or name.startswith("ERROR:"):
+            raise RuntimeError(f"Engram shared host backing creation failed: {name}")
+
+        error = None
+        try:
+            if self.shm is None:
+                # Python 3.12 tracks attachments as owners. Match vLLM's
+                # SharedMemory attach path so only the creator unlinks it.
+                with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
+                    self.shm = shared_memory.SharedMemory(name=name)
+            assert self.shm.size >= size
+            _madvise_hugepage(self.shm, size)
+            self.tensor = torch.frombuffer(self.shm.buf, dtype=dtype, count=rows * row_elements).reshape(shape)
+        except Exception as exc:  # noqa: BLE001 - aggregated below
+            error = f"{type(exc).__name__}: {exc}"
+
+        errors: list[str | None] = [None] * group.world_size
+        dist.all_gather_object(errors, error, group=cpu_group)
+        failures = "; ".join(f"rank {rank}: {failure}" for rank, failure in enumerate(errors) if failure is not None)
+        # Fence every mapping (or every failure) before the leader unlinks.
+        dist.barrier(group=cpu_group)
+        if failures:
+            self.close()
+            if group.rank_in_group == 0:
+                self._unlink()
+            raise RuntimeError(f"Engram shared host-memory initialization failed: {failures}")
+        if group.rank_in_group == 0:
+            self._unlink()
+
+    def _unlink(self) -> None:
+        try:
+            shm = self.shm
+            if shm is not None:
+                shm.unlink()
+        except OSError as exc:
+            logger.warning("Engram shared host backing unlink failed: %s", exc)
+
+    def close(self) -> None:
+        """Drop the mapping; safe to call more than once."""
+        self.tensor = None
+        if self.shm is not None:
+            self.shm.close()
+            self.shm = None
 
 
 class SharedUvaBuffer:
