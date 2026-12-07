@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 layer-outermost cache placement and allocation."""
 
+import os
 from dataclasses import replace
 
 import torch
@@ -62,11 +63,37 @@ def indexer_fp8_cache_contract() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.POOL_KEY_INDEXER_FP8)
 
 
-def uses_v41_a6_fp8() -> bool:
-    """A6 608-byte fp8 KV pages (opt-in via V41_A6_FP8=1)."""
-    import os as _os
+# Engine-decided default for the A6 608-byte fp8 page path. ``None`` means
+# "not decided yet" and falls back to the legacy V41_A6_FP8 switch.
+_FORCED_A6_FP8: bool | None = None
 
-    return _os.environ.get("V41_A6_FP8") == "1"
+
+def set_v41_a6_fp8_enabled(enabled: bool) -> None:
+    """Record the engine's decision (derived from --kv-cache-dtype).
+
+    A6 speaks a 608-byte fp8 page, so the packed backend is the correct one
+    exactly when the main KV cache is fp8. Explicit V41_A6_FP8=0/1 still wins
+    so bring-up can force either branch.
+    """
+    global _FORCED_A6_FP8
+    if os.environ.get("V41_A6_FP8") in ("0", "1"):
+        return
+    _FORCED_A6_FP8 = bool(enabled)
+
+
+def set_v41_a6_fp8_from_cache_config(cache_config) -> None:
+    """Same as above, for call sites holding vllm_config.cache_config."""
+    dtype = getattr(cache_config, "cache_dtype", None)
+    set_v41_a6_fp8_enabled(str(dtype or "").lower().startswith("fp8"))
+
+
+def uses_v41_a6_fp8() -> bool:
+    """A6 608-byte fp8 KV pages: engine dtype decides, env overrides."""
+    if os.environ.get("V41_A6_FP8") in ("0", "1"):
+        return os.environ["V41_A6_FP8"] == "1"
+    if _FORCED_A6_FP8 is not None:
+        return _FORCED_A6_FP8
+    return False
 
 
 def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):

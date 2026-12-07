@@ -82,6 +82,7 @@ from vllm_ascend.utils import (
 from .cache_config import (
     make_mla_cache_spec,
     make_swa_cache_spec,
+    set_v41_a6_fp8_from_cache_config,
 )
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
@@ -580,6 +581,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
 
     def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False):
         block_size = cache_config.block_size
+        set_v41_a6_fp8_from_cache_config(cache_config)
         spec = make_swa_cache_spec(
             block_size=block_size,
             window_size=window_size,
@@ -726,6 +728,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         width = config.head_dim
         self.softmax_scale = width**-0.5
         if role.is_kv_source:
+            set_v41_a6_fp8_from_cache_config(getattr(vllm_config, "cache_config", None))
             self.long_kv_cache = DeepseekV41CacheLayer(
                 vllm_config,
                 f"{prefix}.long_kv_cache",
