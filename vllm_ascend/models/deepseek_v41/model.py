@@ -724,11 +724,14 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.topology = topology
         self.shared_state = None
         self.prefix = prefix
+        # The cache layout has to be decided before the ops that speak it are
+        # resolved, otherwise the first layer picks the operands from a stale
+        # "not decided yet" answer.
+        set_v41_a6_fp8_from_cache_config(getattr(vllm_config, "cache_config", None))
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         width = config.head_dim
         self.softmax_scale = width**-0.5
         if role.is_kv_source:
-            set_v41_a6_fp8_from_cache_config(getattr(vllm_config, "cache_config", None))
             self.long_kv_cache = DeepseekV41CacheLayer(
                 vllm_config,
                 f"{prefix}.long_kv_cache",

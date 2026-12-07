@@ -81,10 +81,21 @@ def set_v41_a6_fp8_enabled(enabled: bool) -> None:
     _FORCED_A6_FP8 = bool(enabled)
 
 
+# KV cache dtypes that A6 pages with the 608-byte fp8 layout. ``mxfp8`` is a
+# packed 8-bit format as well and shares the delivered epilogue operators.
+_A6_PACKED_KV_DTYPES = ("fp8", "mxfp8")
+
+
 def set_v41_a6_fp8_from_cache_config(cache_config) -> None:
-    """Same as above, for call sites holding vllm_config.cache_config."""
-    dtype = getattr(cache_config, "cache_dtype", None)
-    set_v41_a6_fp8_enabled(str(dtype or "").lower().startswith("fp8"))
+    """Same as above, for call sites holding ``vllm_config.cache_config``.
+
+    A missing config is "nothing to record", not "not fp8": deciding from a
+    ``None`` would overwrite an answer another layer already stored.
+    """
+    if cache_config is None:
+        return
+    dtype = str(getattr(cache_config, "cache_dtype", "") or "").lower()
+    set_v41_a6_fp8_enabled(dtype.startswith(_A6_PACKED_KV_DTYPES))
 
 
 def uses_v41_a6_fp8() -> bool:

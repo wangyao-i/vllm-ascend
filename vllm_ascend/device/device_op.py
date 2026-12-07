@@ -54,16 +54,10 @@ class BaseDeviceAdaptor:
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
         """Return the packed-cache ABI implementation, or use standard caches.
 
-        A6 speaks the 608-byte fp8 page, not A5's 544/320 packed layout. Selected
-        by the engine's KV cache dtype (see cache_config); the bf16 + indexer-fp8
-        path must stay byte-identical, so bf16 keeps returning None.
+        The 608-byte page belongs to A6 only; the adaptor that speaks it
+        overrides this hook, so every other profile keeps reading standard
+        caches whatever its KV cache dtype is.
         """
-        from vllm_ascend.models.deepseek_v41.cache_config import uses_v41_a6_fp8
-
-        if uses_v41_a6_fp8():
-            from vllm_ascend.models.deepseek_v41.a6_packed_cache import A6PackedCacheOps
-
-            return A6PackedCacheOps
         return None
 
     @staticmethod
@@ -2032,6 +2026,24 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
     operations retain the base behaviour, including the weight layouts validated
     with the A6 kernels.
     """
+
+    @staticmethod
+    def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
+        """Return the A6 608-byte packed-cache ABI when the KV cache is fp8.
+
+        The A6 608-byte page is the only packed layout the delivered
+        ``kv_compress_epilog`` / ``mixed_quant_sparse_flash_mla_fp8`` operators
+        read, so the packed backend is correct exactly when the main KV cache is
+        fp8. The bf16 + indexer-fp8 path must stay byte-identical, so bf16 keeps
+        returning None.
+        """
+        from vllm_ascend.models.deepseek_v41.cache_config import uses_v41_a6_fp8
+
+        if uses_v41_a6_fp8():
+            from vllm_ascend.models.deepseek_v41.a6_packed_cache import A6PackedCacheOps
+
+            return A6PackedCacheOps
+        return None
 
     @staticmethod
     def npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs):
