@@ -721,7 +721,13 @@ class AscendDSAV41Impl:
         context = get_forward_context().no_compile_layers
         source_layer = context[self.index_k_source_prefix]
         source_cache = source_layer.kv_cache[0]
-        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+        from vllm_ascend.device import indexer_c4
+
+        # HiF4 never builds the folded candidate plane, so looking it up here would
+        # KeyError on every candidate-filter consumer layer. Such a layer falls back
+        # to plain QLI, which does not consume a candidate plane.
+        hif4 = indexer_c4.hif4_enabled()
+        if self.role.uses_candidate_filter and not hif4 and getattr(attn.indexer, "packed_cache_ops", None) is not None:
             folded_name = self.index_k_source_prefix + "_folded"
             folded_cache = context[folded_name].kv_cache[0]
             source_cache = (*source_cache, folded_cache)
@@ -736,8 +742,8 @@ class AscendDSAV41Impl:
             metadata.indexer.cache,
             quantized_query=prepared_indexer.quantized_query,
             query_scale=prepared_indexer.query_scale,
-            is_candidate_source=self.role.is_candidate_source,
-            uses_candidate_filter=self.role.uses_candidate_filter,
+            is_candidate_source=self.role.is_candidate_source and not hif4,
+            uses_candidate_filter=self.role.uses_candidate_filter and not hif4,
             candidate_topk_blocks=self.topology.candidate_topk_blocks,
             candidate_block_size=self.topology.candidate_block_size,
             candidates=shared.candidates[: hidden_states.shape[0]],
@@ -752,7 +758,7 @@ class AscendDSAV41Impl:
             shared.topk_indices[: selected.shape[0]].fill_(-1)
         elif not getattr(attn, "uses_a5_packed_cache", False):
             shared.topk_indices[: selected.shape[0]].copy_(selected)
-        if self.role.is_candidate_source:
+        if self.role.is_candidate_source and not hif4:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
         return shared.topk_indices[: hidden_states.shape[0]]
 
@@ -1788,10 +1794,21 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:
+                from vllm_ascend.device import indexer_c4
+
+                # Deferred tasks run after the build context restores the builder's mode.
+                metadata_in_graph = self._device_metadata_in_graph
+                # The compute call selects the mode the same way: the delivered QLI v2 pair
+                # tiles its metadata for the operand format, so the two must agree. The
+                # candidate axis is cleared with the mode: compute passes no candidates on
+                # a HiFloat4 plane, so the metadata must not tile for any either.
+                quant_mode = self._device_backend.index_quant_mode()
+                hif4 = quant_mode == indexer_c4.HIF4_QUANT_MODE
                 candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
                 ratios = _config_value(text_config, "compress_ratios")
                 emits_candidates = (
                     ratios is not None
+                    and not hif4
                     and 0 <= candidate_source < len(ratios)
                     and int(ratios[candidate_source]) == req.compress_ratio
                 )
@@ -1799,8 +1816,6 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                 candidate_block_size = (
                     int(_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
                 )
-                # Deferred tasks run after the build context restores the builder's mode.
-                metadata_in_graph = self._device_metadata_in_graph
 
                 def build_qli_metadata() -> None:
                     if req.num_actual_tokens == 0 and not metadata_in_graph:

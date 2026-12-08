@@ -1,0 +1,12 @@
+pr: 76
+entries:
+  - category: feature
+    text: Added W4A4_HIF4 and W4A8_HIFP4_MXFP8 quantization for Linear and MoE layers, including the HiFloat4 explicit-step SwiGLU grouped-matmul chain and mixed-checkpoint group-size handling.
+    hardware: [A5, A6]
+  - category: config
+    text: Added the `enable_indexer_cache_hif4` switch, which stores the DeepSeek-V4 indexer K cache as packed HiFloat4 with a float32 block scale (quant mode 6) instead of FP8 or MXFP4.
+    model: deepseek-v4
+    hardware: [A5, A6]
+  - category: feature
+    text: The DeepSeek-V4/V4.1 indexer K cache can now be stored in HiFloat4, and the delivered quantized LightningIndexer selects on real scores in that mode instead of a stand-in.
+    model: deepseek-v4

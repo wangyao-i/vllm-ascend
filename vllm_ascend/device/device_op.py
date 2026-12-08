@@ -34,7 +34,12 @@ from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.quantization.utils import QUANT_DTYPES, get_dynamic_mx_quant_scale_alg
+from vllm_ascend.quantization.utils import (
+    HIFLOAT4_X2_DTYPE,
+    QUANT_DTYPES,
+    get_dynamic_mx_quant_scale_alg,
+    hif4_dynamic_quant,
+)
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
@@ -1227,6 +1232,13 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def maybe_normalize_mxfp_scale_layout(scale: torch.Tensor | None) -> torch.Tensor | None:
         if scale is None or scale.ndim != 2:
             return scale
+        if scale.dtype == torch.float32:
+            # HiFloat4 scale: plain float32, one scale per block, no ALIGN
+            # trailing dim (unlike the uint8 e8m0 MXFP scale) — only a trailing
+            # 1 is appended.
+            # TODO(hif4): dispatching on dtype is implicit; switch to an
+            # explicit scale-layout tag if the scale formats ever diverge more.
+            return scale.unsqueeze(-1)
         if scale.shape[-1] % 2 != 0:
             raise ValueError(f"Invalid MXFP scale shape: {tuple(scale.shape)}")
         return scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
@@ -1281,6 +1293,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             )
 
         if dynamic_scale is None:
+            if act_quant_type == HIFLOAT4_X2_DTYPE:
+                # Delivered cann_ops_nn op (rationale in w4a4_hif4.py); its
+                # (M, Kb, 1) scale is already normalized.
+                hidden_states, dynamic_scale = hif4_dynamic_quant(hidden_states, axis=-1)
+                return hidden_states, dynamic_scale
             hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=act_quant_type,
@@ -1510,7 +1527,12 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def indexer_quantize_query(q):
-        """Quantize indexer query. A5: fp8 quant, no extra scale conversion."""
+        """Quantize indexer query. A5: fp8 quant, no extra scale conversion.
+        With the C4 cache the query is FP4 + E8M0 instead."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled():
+            return indexer_c4.quantize(q)
         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
         return q_quant, q_scale
 
@@ -1519,7 +1541,19 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         """Quantize q (fp8) and scatter kv via fused indexer_compress_epilog_v2.
         On A5, the fused op handles kv quantization, k_cache scatter, and
         scale_cache scatter internally. q is quantized separately for use
-        by lightning_indexer."""
+        by lightning_indexer. With C4 both steps run in torch: FP4 + E8M0
+        quantization, then a byte scatter into the paged cache."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled():
+            q_quant, q_scale = indexer_c4.quantize(q)
+            kv_out = None
+            kv_scale_out = None
+            if kv is not None:
+                kv_out, kv_scale_out = indexer_c4.quantize(kv)
+                indexer_c4.scatter_rows(indexer_k_cache, indexer_scale_cache, slot_mapping, kv_out, kv_scale_out)
+            return q_quant, q_scale, kv_out, kv_scale_out
+
         q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
 
         kv_out = kv
@@ -1538,7 +1572,17 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
         """Part1 of multi-stream indexer scatter.
         A5: fused indexer_compress_epilog_v2 handles both k_cache and scale_cache.
-        Returns (kv, None) to signal Part3 is a no-op."""
+        Returns (kv, None) to signal Part3 is a no-op. With C4 Part1 writes only
+        the packed values; the E8M0/float32 scales land in Part3."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled():
+            if kv is None:
+                return None, None
+            kv_out, kv_scale = indexer_c4.quantize(kv)
+            indexer_c4.scatter_rows(indexer_k_cache, None, slot_mapping, kv_out, None)
+            return kv_out, kv_scale
+
         if kv is None:
             return None, None
         torch.ops._C_ascend.indexer_compress_epilog_v2(
@@ -1552,13 +1596,25 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
         """Part3 of multi-stream indexer scatter.
-        A5: no-op — fused op in Part1 already handled scale_cache."""
+        A5: no-op — fused op in Part1 already handled scale_cache. With C4
+        Part1 writes only the packed values, so the E8M0 scales land here."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled():
+            if kv_scale is not None:
+                indexer_c4.scatter_scales(indexer_scale_cache, slot_mapping, kv_scale)
+            return
         pass
 
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
         """Warmup profiling for indexer quant+scatter.
         A5: fused indexer_compress_epilog_v2 with dummy cache tensor."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled():
+            indexer_c4.quantize(hidden_states)
+            return
         dummy_cache_shape = (1, 1, 1, hidden_states.shape[-1])
         indexer_full_cache_dummy = torch.zeros(dummy_cache_shape, dtype=torch.uint8, device=hidden_states.device)
         torch.ops._C_ascend.indexer_compress_epilog_v2(
@@ -1574,7 +1630,12 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def get_dsa_indexer_quant_mode() -> int:
         """A5: q/k are fp8_e4m3fn with fp32 scales, so lightning indexer runs
         in FP8 quant mode (QUANT_MODE_FP8 = 1 in
-        csrc/attention/quant_lightning_indexer_v2)."""
+        csrc/attention/quant_lightning_indexer_v2). With the C4 cache the
+        operands are FP4 + E8M0, i.e. QUANT_MODE_MXFP4 = 5."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled():
+            return indexer_c4.quant_mode()
         return 1
 
     @staticmethod
@@ -1585,11 +1646,24 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     def prepare_dsa_indexer_query_scale(q_scale):
         """A5: cast query dequant scale to float32."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled():
+            if indexer_c4.cache_format() == "hif4":
+                # HiFloat4 dequant scales are float32 block scales already.
+                return q_scale if q_scale.dtype == torch.float32 else q_scale.float()
+            # The MX C4 query scale is the E8M0 pair axis the operator reads, not a float.
+            return q_scale
         return q_scale.float()
 
     @staticmethod
     def prepare_dsa_indexer_key_scale(indexer_scale_cache):
         """A5: cast key dequant scale to float32."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled():
+            # (block, slot, head, d/32) E8M0 -> the (d/64, 2) pair axis the operator expects.
+            return indexer_c4.scale_view_for_op(indexer_scale_cache)
         return indexer_scale_cache.squeeze(-2).float()
 
     # ===== Q RMS Norm =====
@@ -1693,18 +1767,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         indexer_scale_cache_idx = indexer_scale_cache_idx
 
         if enable_sparse_li_c4:
+            from vllm_ascend.device import indexer_c4
+
             assert len(kv_cache) == 2
             assert q_li_shape_ori is not None
             assert q_li_scale is not None
 
             # C4 uses cann_ops_transformer.quant_lightning_indexer (V2 API)
-            # with quant_mode=5: q/k=float4_e2m1, scale=float8_e8m0, w=float32.
+            # with quant_mode 6 (HiFloat4, float32 scales) or 5 (MX, E8M0), w=float32.
             # V2 API uses: topk (not sparse_count), mask_mode (not sparse_mode),
             # cu_seqlens_q/seqused_k (not actual_seq_lengths_*),
             # and requires metadata from quant_lightning_indexer_metadata.
             # k_descale (PA_BBND, quant_mode=5): (block_num, block_size, k_n, d/64, 2)
             key_dequant_scale = kv_cache[indexer_scale_cache_idx]
-            # quant_mode=5 requires weights to be float32.
+            # Both 4-bit modes require weights to be float32.
             weights_c4 = weights.to(torch.float32)
 
             # TND layout requires cu_seqlens_q (b+1,) cumulative.
@@ -1724,7 +1800,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 num_heads_k=1,
                 head_dim=head_dim,
                 topk=2048,
-                quant_mode=5,
+                quant_mode=indexer_c4.quant_mode(),
                 cu_seqlens_q=cu_seqlens_q,
                 seqused_k=seqused_k,
                 batch_size=batch_size,
@@ -1747,7 +1823,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 q_li_scale,
                 key_dequant_scale,
                 topk=2048,
-                quant_mode=5,
+                quant_mode=indexer_c4.quant_mode(),
                 cu_seqlens_q=cu_seqlens_q,
                 seqused_k=seqused_k,
                 block_table=attn_metadata.block_table,
@@ -2075,6 +2151,10 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
     def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
         return A5DeviceAdaptor.dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping)
 
+    @staticmethod
+    def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
+        return A5DeviceAdaptor.warmup_indexer_quant_scatter(hidden_states, slot_mapping)
+
     # --- lightning indexer op selection: delivered V2 (A6 fp8 kernel), in-tree fallback ---
 
     @staticmethod
@@ -2135,6 +2215,26 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         import os as _os
 
         if enable_sparse_li_c4:
+            from vllm_ascend.device import indexer_c4
+
+            if indexer_c4.enabled():
+                # The C4 plane (HiFloat4 or MX-FP4) is served by the delivered
+                # QLI v2 op with quant_mode 5/6, exactly as on A5.
+                return A5DeviceAdaptor.indexer_select_post_process(
+                    q_li,
+                    q_li_scale,
+                    q_li_shape_ori,
+                    weights,
+                    kv_cache,
+                    indexer_k_cache_idx,
+                    indexer_scale_cache_idx,
+                    attn_metadata,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    enable_sparse_li_c8,
+                    enable_sparse_li_c4,
+                    use_torch_npu_lightning_indexer,
+                )
             raise RuntimeError("C4 lightning indexer is not supported by the A6 adaptor.")
         if not enable_sparse_li_c8:
             query = q_li if q_li_shape_ori is None else q_li.view(q_li_shape_ori)

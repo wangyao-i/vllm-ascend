@@ -134,10 +134,19 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
     if uses_a5_packed_cache():
         if head_size != INDEX_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {INDEX_HEAD_DIM}, got {head_size}")
-        scale_dim = head_size // 32
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.hif4_enabled():
+            # HiFloat4: 4-bit values two per byte plus one float32 block scale per
+            # 64 values -- the same 72-byte row the V4 C4 plane uses.
+            scale_dim = indexer_c4.scale_dim(head_size)
+            scale_dtype = indexer_c4.scale_dtype()
+        else:
+            # MX-FP4: two values per byte plus one E8M0 scale per 32 values.
+            scale_dim = head_size // 32
+            scale_dtype = torch.uint8
         head_size //= 2
         dtype = torch.uint8
-        scale_dtype = torch.uint8
     elif indexer_fp8_cache_contract():
         # The FP8 quant-lightning-indexer kernel reads an E4M3 key plane with
         # FP32 descales; an INT8 plane fails with EZ1009. This is the same

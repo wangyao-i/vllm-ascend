@@ -2237,7 +2237,17 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             )
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer[: qli_metadata.numel()] = qli_metadata
+        # The delivered metadata publishes 2048 int32 while the in-tree one
+        # returns 1024; copy whatever arrived and refuse to truncate, matching
+        # the SAS sibling above. The buffer is a graph-visible address, so it is
+        # never rebound -- only its prefix is refreshed.
+        metadata_size = qli_metadata.numel()
+        if metadata_size > self.qli_metadata_buffer.numel():
+            raise ValueError(
+                f"QLI metadata exceeds persistent buffer capacity: size={metadata_size}, "
+                f"capacity={self.qli_metadata_buffer.numel()}"
+            )
+        self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
         if use_specialized_metadata:
             metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer
