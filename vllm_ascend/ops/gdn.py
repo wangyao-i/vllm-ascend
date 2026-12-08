@@ -16,6 +16,7 @@
 #
 
 from functools import lru_cache, wraps
+from inspect import signature
 
 import torch
 import torch_npu
@@ -28,6 +29,7 @@ from fla_npu.ops.ascendc import (
 from torch import nn
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -56,6 +58,8 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.utils import vllm_version_is
 
+logger = init_logger(__name__)
+_MAX_FUSED_RECURRENT_TOKENS = 8
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 
 
@@ -223,6 +227,27 @@ def _get_recurrent_state_flat_indices(
     flat_indices = seq_ids * num_slots + (token_ids - starts[seq_ids]).clamp(min=0, max=num_slots - 1)
     metadata.recurrent_state_flat_indices = flat_indices
     return flat_indices
+
+
+@lru_cache(maxsize=1)
+def _supports_fused_recurrent_gdn() -> bool:
+    if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
+        return False
+    # Hybrid FLA wheels keep the old public signature. Probe the selected backend.
+    required = {"use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"}
+    try:
+        from fla_npu.ops import ascendc
+
+        resolver = getattr(ascendc, "_get_direct_op", None)
+        op = resolver("npu_recurrent_gated_delta_rule") if resolver is not None else recurrent_gated_delta_rule
+        supported = callable(op) and required.issubset(signature(op).parameters)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+        supported = False
+    if supported:
+        logger.info("Selecting fused recurrent GDN preprocessing for eligible A6 decode batches.")
+    else:
+        logger.warning("A6 decode is using external GDN preprocessing: the installed FLA API lacks recurrent fusion.")
+    return supported
 
 
 def _split_head_first_conv_output(
@@ -743,7 +768,29 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
         # 2. Recurrent attention
-        g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
+        has_spec = spec_sequence_masks is not None
+        fuse_recurrent = (
+            (has_spec or attn_metadata.num_decodes > 0)
+            and mixed_qkv.dtype == a.dtype == b.dtype == torch.bfloat16
+            and self.head_k_dim == self.head_v_dim == 128
+            and self.A_log.dtype == torch.float32
+            and self.dt_bias is not None
+            and not (has_spec and attn_metadata.spec_decode_metadata.use_upstream_recurrent)
+            and not (has_spec and self.num_spec + 1 > _MAX_FUSED_RECURRENT_TOKENS)
+            and _supports_fused_recurrent_gdn()
+        )
+        fusion_kwargs = {}
+        if fuse_recurrent:
+            fusion_kwargs = {
+                "use_qk_l2norm_in_kernel": True,
+                "use_gate_in_kernel": True,
+                "use_beta_sigmoid_in_kernel": True,
+                "A_log": self.A_log,
+                "dt_bias": self.dt_bias.float(),
+            }
+            g, beta = a.contiguous().unsqueeze(0), b.contiguous().unsqueeze(0)
+        else:
+            g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         if spec_sequence_masks is not None:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 g_spec = g
@@ -768,8 +815,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None:
-            query_spec = l2norm_fwd(query_spec)
-            key_spec = l2norm_fwd(key_spec)
+            if not fuse_recurrent:
+                query_spec = l2norm_fwd(query_spec)
+                key_spec = l2norm_fwd(key_spec)
             if attn_metadata.spec_decode_metadata.use_upstream_recurrent:
                 # The native packed-index API bounds accepted_prev by the
                 # current query length. Reuse vLLM's strided state-table API
@@ -804,6 +852,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         spec_causal_conv1d_meta.query_start_loc,
                     ),
                     num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
+                    **fusion_kwargs,
                 ).unsqueeze(0)
         else:
             core_attn_out_spec, last_recurrent_state = None, None
@@ -820,8 +869,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 key_decode = key_non_spec[:, :num_decode_tokens]
                 value_decode = value_non_spec[:, :num_decode_tokens]
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            query_decode = l2norm_fwd(query_decode.contiguous())
-            key_decode = l2norm_fwd(key_decode.contiguous())
+            query_decode = query_decode.contiguous()
+            key_decode = key_decode.contiguous()
+            if fuse_recurrent:
+                value_decode = value_decode.contiguous()
+            else:
+                query_decode = l2norm_fwd(query_decode)
+                key_decode = l2norm_fwd(key_decode)
             core_attn_out_decode = recurrent_gated_delta_rule(
                 query_decode.squeeze(0),
                 key_decode.squeeze(0),
@@ -835,6 +889,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     non_spec_state_indices_tensor,
                     num_decode_tokens,
                 ),
+                **fusion_kwargs,
             ).unsqueeze(0)
         else:
             core_attn_out_decode = None
@@ -856,6 +911,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     value_non_spec = value_non_spec[:, num_decode_tokens:]
                 g_non_spec = g_non_spec[:, num_decode_tokens:]
                 beta_non_spec = beta_non_spec[:, num_decode_tokens:]
+
+            if fuse_recurrent:
+                # The prefill slice still needs transformed gates in a mixed batch.
+                g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
+                    self.A_log, g_non_spec.squeeze(0).contiguous(), beta_non_spec.squeeze(0).contiguous(), self.dt_bias
+                )
 
             # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
             # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
@@ -967,8 +1028,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
         elif attn_metadata.num_decodes > 0:
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            query_non_spec = l2norm_fwd(query_non_spec)
-            key_non_spec = l2norm_fwd(key_non_spec)
+            if not fuse_recurrent:
+                query_non_spec = l2norm_fwd(query_non_spec)
+                key_non_spec = l2norm_fwd(key_non_spec)
             core_attn_out_non_spec = recurrent_gated_delta_rule(
                 query_non_spec.squeeze(0),
                 key_non_spec.squeeze(0),
@@ -982,6 +1044,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     non_spec_state_indices_tensor,
                     num_decode_tokens,
                 ),
+                **fusion_kwargs,
             ).unsqueeze(0)
         else:
             core_attn_out_non_spec, last_recurrent_state = None, None

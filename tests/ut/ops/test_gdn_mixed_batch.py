@@ -281,9 +281,15 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
 
 
 @pytest.mark.parametrize("speculative,adaptive", [(False, False), (True, False), (True, True)])
-def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive):
+@pytest.mark.parametrize("fusion_available", [False, True])
+def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, fusion_available):
     layer = _make_layer()
-    packed = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    width = 128
+    layer.key_dim = layer.value_dim = layer.head_k_dim = layer.head_v_dim = width
+    packed = torch.arange(4 * 3 * width, dtype=torch.float32).reshape(4, 3 * width).to(torch.bfloat16)
+    a = torch.full((4, 1), 2, dtype=torch.bfloat16)
+    b = torch.full_like(a, -3)
+    fused = fusion_available and not adaptive
     metadata = _make_mixed_metadata()
     metadata.num_prefills = 0
     metadata.num_prefill_tokens = 0
@@ -311,7 +317,7 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive):
         conv_metadata.query_start_loc = torch.tensor([0, 1, 4], dtype=torch.int32)
         conv_metadata.num_accepted_tokens = torch.tensor([3, 2], dtype=torch.int32)
         metadata.spec_decode_metadata.actual_seq_lengths = torch.tensor([0, 1, 3], dtype=torch.int32)
-    output = torch.empty(4, 1, 2)
+    output = torch.empty(4, 1, width, dtype=packed.dtype)
     context = ForwardContext(
         no_compile_layers={layer.prefix: layer},
         attn_metadata={layer.prefix: metadata},
@@ -319,17 +325,28 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive):
     )
 
     def recurrent(q, k, v, state, **kwargs):
-        torch.testing.assert_close(q, packed[:, :2].reshape(4, 1, 2))
-        torch.testing.assert_close(k, packed[:, 2:4].reshape(4, 1, 2))
-        torch.testing.assert_close(v, packed[:, 4:].reshape(4, 1, 2))
+        torch.testing.assert_close(q, packed[:, :width].reshape(4, 1, width))
+        torch.testing.assert_close(k, packed[:, width : 2 * width].reshape(4, 1, width))
+        torch.testing.assert_close(v, packed[:, 2 * width :].reshape(4, 1, width))
+        if fused:
+            assert (
+                kwargs["use_qk_l2norm_in_kernel"]
+                and kwargs["use_gate_in_kernel"]
+                and kwargs["use_beta_sigmoid_in_kernel"]
+            )
+            torch.testing.assert_close(kwargs["g"], a)
+            torch.testing.assert_close(kwargs["beta"], b)
+            assert kwargs["dt_bias"].dtype == torch.float32
+        else:
+            assert "use_gate_in_kernel" not in kwargs
         if speculative:
             torch.testing.assert_close(kwargs["num_accepted_tokens"], torch.tensor([1, 2], dtype=torch.int32))
         return v.clone()
 
     def upstream_recurrent(q, k, v, **kwargs):
-        torch.testing.assert_close(q[0], packed[:, :2].reshape(4, 1, 2))
-        torch.testing.assert_close(k[0], packed[:, 2:4].reshape(4, 1, 2))
-        torch.testing.assert_close(v[0], packed[:, 4:].reshape(4, 1, 2))
+        torch.testing.assert_close(q[0], packed[:, :width].reshape(4, 1, width))
+        torch.testing.assert_close(k[0], packed[:, width : 2 * width].reshape(4, 1, width))
+        torch.testing.assert_close(v[0], packed[:, 2 * width :].reshape(4, 1, width))
         assert kwargs["ssm_state_indices"] is metadata.spec_state_indices_tensor
         assert kwargs["cu_seqlens"] is conv_metadata.query_start_loc
         assert kwargs["num_accepted_tokens"].tolist() == [3, 2]
@@ -342,13 +359,14 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive):
     )
     with (
         override_forward_context(context),
+        patch("vllm_ascend.ops.gdn._supports_fused_recurrent_gdn", return_value=fusion_available),
         patch("torch.cat", side_effect=AssertionError("unexpected decode cat")),
         patch("vllm_ascend.ops.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
         patch(
             "vllm_ascend.ops.gdn.DeviceOperator.fused_gdn_gating",
             return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)),
-        ),
-        patch("vllm_ascend.ops.gdn.l2norm_fwd", side_effect=lambda x: x),
+        ) as gate,
+        patch("vllm_ascend.ops.gdn.l2norm_fwd", side_effect=lambda x: x) as norm,
         patch("vllm_ascend.ops.gdn.causal_conv1d_update", side_effect=lambda x, *a, **k: x.clone()) as conv,
         patch(
             "vllm_ascend.ops.gdn.causal_conv1d_update_varlen", side_effect=lambda x, *a, **k: x.clone()
@@ -357,8 +375,10 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive):
         patch("vllm_ascend.ops.gdn.fused_recurrent_gated_delta_rule", side_effect=upstream_recurrent),
         patch("vllm_ascend.ops.gdn.maybe_save_kv_layer_to_connector"),
     ):
-        AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(4, 1), torch.zeros(4, 1), output)
-    torch.testing.assert_close(output, packed[:, 4:].reshape(4, 1, 2))
+        AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, output)
+    torch.testing.assert_close(output, packed[:, 2 * width :].reshape(4, 1, width))
+    assert gate.call_count == (0 if fused else 1)
+    assert norm.call_count == (0 if fused else 2)
     if speculative:
         selected_conv = varlen_conv if adaptive else conv
         torch.testing.assert_close(
