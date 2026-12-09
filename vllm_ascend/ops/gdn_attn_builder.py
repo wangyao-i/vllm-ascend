@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import torch
@@ -376,6 +377,20 @@ def _split_gdn_batch(
     num_prefills, num_prefill_tokens = int((lengths > 0).sum()), int(lengths.sum())
     query = torch.cat((lengths.new_zeros(1), lengths.cumsum(0))).to(torch.int32)
     return 0, num_prefills, 0, num_prefill_tokens, m.num_actual_tokens - num_prefill_tokens, query
+
+
+@dataclass
+class GDNDecodeLayout:
+    """Device inputs common to compatible groups of one fixed-width decode batch."""
+
+    block_columns: torch.Tensor | None
+    token_indices: torch.Tensor
+    sequence_mask: torch.Tensor
+
+
+# One dictionary per runner call. Commit descriptors and physical cache IDs
+# always stay with their owning builder, including in RecoverSSM.
+gdn_decode_layouts: ContextVar[dict[tuple, GDNDecodeLayout] | None] = ContextVar("gdn_decode_layouts", default=None)
 
 
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
@@ -746,6 +761,46 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             graph_request_count,
         )
 
+    def _get_shared_decode_layout(
+        self,
+        seq_lens: torch.Tensor,
+        num_spec_decodes: int,
+        num_spec_decode_tokens: int,
+        cache_mode: str,
+    ) -> GDNDecodeLayout | None:
+        layouts = gdn_decode_layouts.get()
+        if layouts is None or cache_mode not in ("align", "none"):
+            return None
+
+        key = (
+            seq_lens.untyped_storage(),
+            seq_lens.storage_offset(),
+            seq_lens.dtype,
+            seq_lens.shape[0],
+            seq_lens.stride(0),
+            num_spec_decodes,
+            num_spec_decode_tokens,
+            cache_mode,
+            self.kv_cache_spec.block_size,
+            self.kv_cache_spec.num_speculative_blocks,
+        )
+        if key not in layouts:
+            columns = None
+            if cache_mode == "align":
+                starts = ((seq_lens - 1) // self.kv_cache_spec.block_size).clamp_(min=0)
+                offsets = torch.arange(
+                    1 + self.kv_cache_spec.num_speculative_blocks,
+                    device=seq_lens.device,
+                    dtype=torch.int32,
+                )
+                columns = (starts[:, None] + offsets).to(torch.int64)
+            layouts[key] = GDNDecodeLayout(
+                block_columns=columns,
+                token_indices=torch.arange(num_spec_decode_tokens, dtype=torch.int32, device=seq_lens.device),
+                sequence_mask=torch.ones(num_spec_decodes, dtype=torch.bool, device=seq_lens.device),
+            )
+        return layouts[key]
+
     def _build_fused_metadata(
         self,
         m: CommonAttentionMetadata,
@@ -849,15 +904,35 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             and mamba_block_table.shape[0] != m.seq_lens.shape[0]
         ):
             mamba_block_table = mamba_block_table[: m.seq_lens.shape[0]]
-        block_table_tensor = mamba_get_block_table_tensor(
-            mamba_block_table,
-            m.seq_lens,
-            self.kv_cache_spec,
-            mamba_cache_mode,
-        )
+        shared_layout = None
+        if (
+            self.use_full_cuda_graph
+            and self.use_spec_decode
+            and num_spec_decodes > 0
+            and num_spec_decodes == m.num_reqs
+            and not getattr(self.speculative_config, "enable_adaptive_verification", False)
+            and num_spec_decode_tokens == num_spec_decodes * (self.num_spec + 1)
+            and query_start_loc_cpu[-1].item() == num_spec_decode_tokens
+            and m.seq_lens.device == mamba_block_table.device
+            and self._can_pad_spec_decode(graph_request_count, num_spec_decode_tokens)
+        ):
+            shared_layout = self._get_shared_decode_layout(
+                m.seq_lens, num_spec_decodes, num_spec_decode_tokens, mamba_cache_mode
+            )
+
+        if shared_layout is None:
+            block_table_tensor = mamba_get_block_table_tensor(
+                mamba_block_table, m.seq_lens, self.kv_cache_spec, mamba_cache_mode
+            )
+        elif shared_layout.block_columns is None:
+            block_table_tensor = mamba_block_table
+        else:
+            block_table_tensor = torch.gather(mamba_block_table, 1, shared_layout.block_columns)
 
         non_spec_conv1d_cache_indices: torch.Tensor | None = None
-        if spec_sequence_masks is not None:
+        if shared_layout is not None:
+            spec_sequence_masks = shared_layout.sequence_mask
+        elif spec_sequence_masks is not None:
             assert spec_sequence_masks_cpu is not None
             spec_sequence_masks.copy_(spec_sequence_masks_cpu, non_blocking=True)
 
@@ -871,7 +946,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             non_spec_query_start_loc = query_start_loc
             num_accepted_tokens = None
         else:
-            query_lens = query_start_loc[1:] - query_start_loc[:-1]
             assert spec_sequence_masks_cpu is not None
 
             if num_prefills == 0 and num_decodes == 0:
@@ -879,10 +953,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     num_spec_decodes * (self.num_spec + 1),
                     query_start_loc_cpu[-1].item(),
                 )
-                spec_token_indx = torch.arange(
-                    spec_token_size,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
+                spec_token_indx = (
+                    shared_layout.token_indices
+                    if shared_layout is not None
+                    else torch.arange(spec_token_size, dtype=torch.int32, device=query_start_loc.device)
                 )
                 non_spec_token_indx = torch.empty(
                     0,
@@ -897,6 +971,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
             else:
+                query_lens = query_start_loc[1:] - query_start_loc[:-1]
                 spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
                     spec_sequence_masks_cpu,
                     num_spec_decodes,

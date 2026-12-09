@@ -15,7 +15,6 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
 from vllm.v1.worker.utils import AttentionGroup
-
 from vllm_ascend._310p.ops.gdn_attn_builder_310 import (
     AscendGDNAttentionBackend310,
     GDNAttentionMetadataBuilder310,
@@ -937,6 +936,61 @@ def test_spec_conv1d_args_use_device_cache_and_accepted_tokens():
     assert torch.equal(
         attn_metadata.spec_decode_metadata.actual_seq_lengths,
         torch.tensor([0, 4, 4], dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+def test_full_graph_reuses_layout_but_keeps_physical_state_indices(builder_cls):
+    common = create_common_attn_metadata(
+        batch_spec=BatchSpec(seq_lens=[4, 20], query_lens=[4, 4], name="two_cache_groups"),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    tables = [torch.arange(10, dtype=torch.int32).view(2, 5) + base for base in (10, 100)]
+    builders = [
+        _make_builder(
+            device=torch.device("cpu"),
+            num_heads=32,
+            num_speculative_tokens=3,
+            builder_cls=builder_cls,
+            mamba_cache_mode="align",
+            num_speculative_blocks=3,
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        )
+        for _ in tables
+    ]
+    kwargs = dict(
+        num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([3, 3], dtype=torch.int32),
+        num_actual_reqs=2,
+    )
+
+    def build_step():
+        return [
+            builder.build(0, common.replace(block_table_tensor=table), **kwargs)
+            for builder, table in zip(builders, tables)
+        ]
+
+    reference = [
+        (meta.spec_state_indices_tensor.clone(), meta.spec_token_indx.clone(), meta.spec_sequence_masks.clone())
+        for meta in build_step()
+    ]
+    layouts = {}
+    scope = ascend_gdn_attn_builder.gdn_decode_layouts.set(layouts)
+    try:
+        actual = build_step()
+    finally:
+        ascend_gdn_attn_builder.gdn_decode_layouts.reset(scope)
+
+    assert len(layouts) == 1
+    for result, (states, tokens, mask) in zip(actual, reference):
+        torch.testing.assert_close(result.spec_state_indices_tensor, states)
+        torch.testing.assert_close(result.spec_token_indx, tokens)
+        torch.testing.assert_close(result.spec_sequence_masks, mask)
+    assert actual[0].spec_state_indices_tensor.data_ptr() != actual[1].spec_state_indices_tensor.data_ptr()
+    torch.testing.assert_close(
+        actual[1].spec_state_indices_tensor - actual[0].spec_state_indices_tensor,
+        torch.full((2, 4), 90, dtype=torch.int32),
     )
 
 
