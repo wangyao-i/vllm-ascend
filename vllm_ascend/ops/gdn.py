@@ -230,18 +230,15 @@ def _get_recurrent_state_flat_indices(
 
 
 @lru_cache(maxsize=1)
-def _supports_fused_recurrent_gdn() -> bool:
+def _supports_fused_recurrent_gdn(op) -> bool:
     if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
         return False
-    # Hybrid FLA wheels keep the old public signature. Probe the selected backend.
+    # FLA overlays can replace the public callable independently of the base
+    # module's private resolver. Inspect exactly what _forward_core will call.
     required = {"use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"}
     try:
-        from fla_npu.ops import ascendc
-
-        resolver = getattr(ascendc, "_get_direct_op", None)
-        op = resolver("npu_recurrent_gated_delta_rule") if resolver is not None else recurrent_gated_delta_rule
         supported = callable(op) and required.issubset(signature(op).parameters)
-    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+    except (TypeError, ValueError):
         supported = False
     if supported:
         logger.info("Selecting fused recurrent GDN preprocessing for eligible A6 decode batches.")
@@ -768,6 +765,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
         # 2. Recurrent attention
+        recurrent_op = recurrent_gated_delta_rule
         has_spec = spec_sequence_masks is not None
         fuse_recurrent = (
             (has_spec or attn_metadata.num_decodes > 0)
@@ -777,7 +775,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.dt_bias is not None
             and not (has_spec and attn_metadata.spec_decode_metadata.use_upstream_recurrent)
             and not (has_spec and self.num_spec + 1 > _MAX_FUSED_RECURRENT_TOKENS)
-            and _supports_fused_recurrent_gdn()
+            and _supports_fused_recurrent_gdn(recurrent_op)
         )
         fusion_kwargs = {}
         if fuse_recurrent:
@@ -837,7 +835,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
             else:
                 actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
-                core_attn_out_spec = recurrent_gated_delta_rule(
+                core_attn_out_spec = recurrent_op(
                     query_spec.squeeze(0),
                     key_spec.squeeze(0),
                     value_spec.squeeze(0),
@@ -876,7 +874,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             else:
                 query_decode = l2norm_fwd(query_decode)
                 key_decode = l2norm_fwd(key_decode)
-            core_attn_out_decode = recurrent_gated_delta_rule(
+            core_attn_out_decode = recurrent_op(
                 query_decode.squeeze(0),
                 key_decode.squeeze(0),
                 value_decode.squeeze(0),
@@ -1031,7 +1029,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_non_spec = l2norm_fwd(query_non_spec)
                 key_non_spec = l2norm_fwd(key_non_spec)
-            core_attn_out_non_spec = recurrent_gated_delta_rule(
+            core_attn_out_non_spec = recurrent_op(
                 query_non_spec.squeeze(0),
                 key_non_spec.squeeze(0),
                 value_non_spec.squeeze(0),

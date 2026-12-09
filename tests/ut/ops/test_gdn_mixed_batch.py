@@ -12,6 +12,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm_ascend.ops.gdn import (
     AscendGatedDeltaNetAttention,
     _pack_conv_weights,
+    _supports_fused_recurrent_gdn,
     initialize_packed_conv_weight,
 )
 from vllm_ascend.ops.gdn_attn_builder import (
@@ -21,6 +22,20 @@ from vllm_ascend.ops.gdn_attn_builder import (
     GDNSpecCausalConv1dMetadata,
     GDNSpecDecodeMetadata,
 )
+
+
+def test_recurrent_fusion_probe_follows_public_backend():
+    def legacy(query, *, beta):
+        pass
+
+    def fused(query, *, beta, use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel, A_log, dt_bias):
+        pass
+
+    with patch("vllm_ascend.ops.gdn.get_current_hardware_profile") as profile:
+        profile.return_value.supports.return_value = True
+        assert not _supports_fused_recurrent_gdn(legacy)
+        assert _supports_fused_recurrent_gdn(fused)
+        assert not _supports_fused_recurrent_gdn(legacy)
 
 
 def _make_mixed_metadata() -> GDNAttentionMetadata:
