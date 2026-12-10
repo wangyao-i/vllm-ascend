@@ -1,0 +1,7 @@
+pr: 81
+entries:
+  - category: feature
+    text: >-
+      Enabled fused ChunkGDN prefill on A6 for eligible Gated DeltaNet batches
+      when the external FLA NPU package provides the chunk operator.
+    hardware: [A6]
