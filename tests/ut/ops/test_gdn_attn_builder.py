@@ -459,6 +459,13 @@ def test_fla_prefill_supports_host_metadata(monkeypatch):
     assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
 
 
+def test_a6_fla_prefill_keeps_regular_decode_builder(monkeypatch):
+    monkeypatch.setattr(ascend_gdn, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", lambda: object())
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    assert AscendGDNFusedAttentionBackend.get_builder_cls() is AscendGDNAttentionMetadataBuilder
+
+
 def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
     builder = _make_builder(
         device=torch.device("cpu"),

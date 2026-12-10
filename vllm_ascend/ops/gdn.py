@@ -324,8 +324,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     @classmethod
     def _supports_host_metadata_prefill(cls) -> bool:
-        """Whether an available fused prefill path only needs host metadata."""
-        use_fla_gdn_prefill = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+        """Whether to select the host-only builder for this attention group."""
+        profile = get_current_hardware_profile()
+        # This builder also prepares speculative decode graphs. The regular
+        # builder already supplies the host chunk descriptors needed by FLA.
+        if not profile.supports(HardwareCapability.GDN_HOST_METADATA_BUILDER):
+            return False
+        use_fla_gdn_prefill = profile.supports(HardwareCapability.FLA_GDN_PREFILL)
         if use_fla_gdn_prefill and _get_fla_gdn_prefill_op() is not None:
             return True
         return cls._probe_fused_chunk()

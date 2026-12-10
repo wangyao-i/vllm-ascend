@@ -98,6 +98,8 @@ class HardwareCapability(Enum):
     DYNAMIC_MX_QUANT_FUSION = auto()
     # Select DynamicMxQuantV3 ``scale_alg=1`` for model paths that require it.
     DYNAMIC_MX_QUANT_SCALE_ALG_ONE = auto()
+    # Use the host-only GDN metadata builder for prefill and captured decode.
+    GDN_HOST_METADATA_BUILDER = auto()
     # Allow probing the separate torch_npu.npu_chunk_gated_delta_rule API.
     CANN_GDN_PREFILL_PROBE = auto()
     # Allow GDN prefill to use the external FLA NPU fused operator.
@@ -302,6 +304,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.ATB_WARMUP,
         HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
+        HardwareCapability.GDN_HOST_METADATA_BUILDER,
         HardwareCapability.CANN_GDN_PREFILL_PROBE,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
@@ -354,6 +357,7 @@ _A5_CAPABILITIES = frozenset(
         HardwareCapability.ENGRAM_TRITON_GATE,
         HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
         HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
+        HardwareCapability.GDN_HOST_METADATA_BUILDER,
         HardwareCapability.CANN_GDN_PREFILL_PROBE,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FP8_ATTENTION,
@@ -397,6 +401,7 @@ _A6_UNSUPPORTED_CAPABILITIES = frozenset(
         # Use generic cache writes without changing tensor views or dtypes.
         HardwareCapability.SCATTER_ND_CACHE_STORE,
         HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+        HardwareCapability.GDN_HOST_METADATA_BUILDER,
         HardwareCapability.CANN_GDN_PREFILL_PROBE,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
@@ -539,6 +544,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.ENGRAM_TRITON_GATE,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
+                    HardwareCapability.GDN_HOST_METADATA_BUILDER,
                     HardwareCapability.CANN_GDN_PREFILL_PROBE,
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FP8_ATTENTION,
