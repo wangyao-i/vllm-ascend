@@ -63,6 +63,112 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
     )
 
 
+def test_v41_a6_hc_pre_folds_the_padded_weight_and_collapses_with_the_handoff_mix():
+    """The A6 path pads to 4096/7168, folds ``rstd`` into the weight, and keeps ``y``.
+
+    The delivered ``mhc_pre_sinkhorn`` takes its RMS over the width it is handed, so
+    the padded width widens the denominator and the folded weight carries the
+    reciprocal. It also collapses with its own ``pre``, while V4.1 collapses with the
+    layer-to-layer ``pre_mix`` handoff, so ``y`` is built from ``pre_mix``.
+    """
+    layer = _layer()
+    layer.hc_pre_width_alignment = 4096
+    dim, pad = 4090, 6
+    x = torch.randn(2, 4, dim, dtype=torch.bfloat16)
+    hc_fn = torch.randn(24, 4 * dim, dtype=torch.float32)
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn(24, dtype=torch.float32)
+    pre_mix = torch.randn(2, 4, dtype=torch.float32)
+    op_y = torch.randn(2, 4096, dtype=torch.bfloat16)
+    post = torch.randn(2, 4)
+    h_res = torch.randn(2, 16)
+    h_pre = torch.randn(2, 4)
+    fake_op = MagicMock(return_value=(op_y, post, h_res, h_pre))
+
+    with patch.object(deepseek_v41_module, "delivered_op", return_value=fake_op) as resolve:
+        y, got_post, got_comb, got_pre = layer.hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
+
+    resolve.assert_called_once_with("mhc_pre_sinkhorn")
+    padded_x, weight, scale_arg, base_arg, mult_arg, iters_arg, eps_arg, norm_arg, out_flag = fake_op.call_args.args
+    assert padded_x.shape == (2, 4, dim + pad)
+    torch.testing.assert_close(padded_x[..., :dim], x)
+    assert torch.count_nonzero(padded_x[..., dim:]) == 0
+    expected_weight = torch.nn.functional.pad(hc_fn.view(24, 4, dim), (0, pad)).reshape(24, 4 * (dim + pad))
+    torch.testing.assert_close(weight, expected_weight * ((dim / (dim + pad)) ** 0.5), rtol=1e-6, atol=1e-6)
+    assert scale_arg is hc_scale and base_arg is hc_base
+    assert (mult_arg, iters_arg, eps_arg, norm_arg, out_flag) == (4, 20, 1e-6, 1e-6, True)
+    # ``y`` is the handoff collapse, not the operator's own ``pre`` collapse.
+    torch.testing.assert_close(y, (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype))
+    torch.testing.assert_close(got_post, post)
+    torch.testing.assert_close(got_comb, h_res.reshape(-1, 4, 4))
+    torch.testing.assert_close(got_pre, h_pre)
+
+
+def test_v41_a6_hc_pre_uses_the_operator_collapse_when_no_mix_is_given(monkeypatch):
+    monkeypatch.setattr(DeepseekV41DecoderLayer, "_HC_PRE_DELIVERED_WIDTHS", (16,))
+    layer = _layer()
+    layer.hc_pre_width_alignment = 16
+    x = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    hc_fn = torch.randn(24, 64, dtype=torch.float32)
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn(24, dtype=torch.float32)
+    op_y = torch.randn(2, 16, dtype=torch.bfloat16)
+    fake_op = MagicMock(return_value=(op_y, torch.randn(2, 4), torch.randn(2, 16), torch.randn(2, 4)))
+
+    with patch.object(deepseek_v41_module, "delivered_op", return_value=fake_op):
+        y, _, _, _ = layer.hc_pre(x, hc_fn, hc_scale, hc_base)
+
+    padded_x, weight = fake_op.call_args.args[:2]
+    # The width is already served: neither input nor weight is copied or rescaled.
+    assert padded_x is x and weight is hc_fn
+    torch.testing.assert_close(y, op_y)
+
+
+def test_v41_a6_hc_pre_falls_back_to_the_torch_reference(monkeypatch):
+    monkeypatch.setattr(DeepseekV41DecoderLayer, "_HC_PRE_DELIVERED_WIDTHS", (16,))
+    layer = _layer()
+    layer.hc_pre_width_alignment = 16
+    x = torch.randn(3, 4, 8, dtype=torch.bfloat16)
+    hc_fn = torch.randn(24, 32, dtype=torch.float32)
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn(24, dtype=torch.float32)
+    pre_mix = torch.randn(3, 4, dtype=torch.float32)
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("EZ1001: mhc_pre_sinkhorn is not available")
+
+    monkeypatch.setattr(deepseek_v41_module, "delivered_op", lambda name: unavailable)
+    with patch.object(deepseek_v41_module.logger, "warning_once") as warned:
+        y, post, comb, pre = layer.hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
+
+    warned.assert_called_once()
+    expected_pre, expected_post, expected_comb = hc_mixes_reference(layer, x, hc_fn, hc_scale, hc_base)
+    torch.testing.assert_close(pre, expected_pre)
+    torch.testing.assert_close(post, expected_post)
+    torch.testing.assert_close(comb, expected_comb)
+    torch.testing.assert_close(y, (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype))
+
+
+def test_v41_hc_pre_torch_matches_the_shared_coefficient_reference():
+    layer = _layer()
+    x = torch.randn(3, 4, 8, dtype=torch.bfloat16)
+    hc_fn = torch.randn(24, 32, dtype=torch.float32)
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn(24, dtype=torch.float32)
+    pre_mix = torch.randn(3, 4, dtype=torch.float32)
+
+    y, post, comb, pre = deepseek_v41_module._hc_pre_torch(x, hc_fn, hc_scale, hc_base, pre_mix, 4, 3, 1e-6, 1e-6)
+
+    expected_pre, expected_post, expected_comb = hc_mixes_reference(layer, x, hc_fn, hc_scale, hc_base)
+    torch.testing.assert_close(pre, expected_pre)
+    torch.testing.assert_close(post, expected_post)
+    torch.testing.assert_close(comb, expected_comb)
+    torch.testing.assert_close(y, (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype))
+    # Without a mix it collapses with its own ``pre``, like the operator does.
+    y_unmixed, *_ = deepseek_v41_module._hc_pre_torch(x, hc_fn, hc_scale, hc_base, None, 4, 3, 1e-6, 1e-6)
+    torch.testing.assert_close(y_unmixed, (pre.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype))
+
+
 def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
     layer = _layer()
     hidden_states = torch.randn(2, 4, 8, dtype=torch.bfloat16)
@@ -170,6 +276,41 @@ def test_v41_rms_norm_cast_preserves_rounded_routing_input(dtype):
     op.assert_called_once_with(x, norm.weight, norm.variance_epsilon)
     assert actual_fp32 is normalized_fp32
     norm.assert_not_called()
+
+
+def test_v41_padded_hc_fn_compensates_the_wider_rms_denominator():
+    """Padding widens the kernel's RMS denominator, so the weight is pre-scaled.
+
+    ``hc_mixes_reference`` divides by the flattened width of the input it is
+    given, which is what the arch35 kernel does. Padding the input therefore
+    makes ``rstd`` sqrt((dim + pad) / dim) too large; ``_pad_hc_fn`` folds the
+    reciprocal into the padded weight so the pre/post/comb coefficients match
+    the unpadded run.
+    """
+    layer = _layer()
+    layer.hc_scale = torch.randn(3)
+    layer.hc_base = torch.randn(24)
+    dim, pad = 8, 3
+    x = torch.randn(2, 4, dim, dtype=torch.bfloat16)
+    hc_fn = torch.randn(24, 4 * dim, dtype=torch.float32)
+
+    expected = hc_mixes_reference(layer, x, hc_fn, layer.hc_scale, layer.hc_base)
+    padded_weight = layer._pad_hc_fn(hc_fn, dim, pad)
+    actual = hc_mixes_reference(
+        layer, torch.nn.functional.pad(x, (0, pad)), padded_weight, layer.hc_scale, layer.hc_base
+    )
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-3)
+
+    # Without the compensation the coefficients drift by the rstd ratio.
+    naive = hc_mixes_reference(
+        layer,
+        torch.nn.functional.pad(x, (0, pad)),
+        torch.nn.functional.pad(hc_fn.view(24, 4, dim), (0, pad)).reshape(24, 4 * (dim + pad)),
+        layer.hc_scale,
+        layer.hc_base,
+    )
+    assert (naive[0] - expected[0]).abs().max() > 1e-3
 
 
 def test_v41_hc_reference_supports_hidden_size_5120():

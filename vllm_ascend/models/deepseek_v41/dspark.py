@@ -215,9 +215,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         model_quant_config = getattr(checkpoint_config, "quantization_config", None)
         main_proj_quant_config = (
             vllm_config.quant_config
-            if DeviceOperator.get_dsv41_packed_cache_ops() is not None
-            and model_quant_config is not None
-            and model_quant_config.get("quant_method") == "fp8"
+            if model_quant_config is not None and model_quant_config.get("quant_method") == "fp8"
             else None
         )
         self.main_proj = ColumnParallelLinear(

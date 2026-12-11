@@ -4,12 +4,25 @@
 
 |产品      | 是否支持 |
 |:----------------------------|:-----------:|
+|<term>Ascend 960DT</term>|      √     |
 |<term>Ascend 950PR&950DT 系列产品</term>|      √     |
 |<term>Atlas A3 系列产品</term>|      √     |
 |<term>Atlas A2 系列产品</term>|      √     |
 |<term>Atlas 200I/500 A2 推理产品</term>|      ×     |
 |<term>Atlas 推理系列产品</term>|      ×     |
 |<term>Atlas 训练系列产品</term>|      ×     |
+
+## Ascend 960DT 自定义算子
+
+构建本分支的 Ascend 960DT custom OPP 时，`csrc/build_aclnn.sh` 会将本目录的 arch35 SparseFlashAttention 编入 `custom_transformer`。更新部署时，需要重新构建自定义算子包和配套的 vllm-ascend wheel。服务通过 `torch.ops._C_ascend.npu_sparse_flash_attention` 调用该包中的实现。
+
+在满足 BF16、64 个 query heads、单 KV head、paged128 和 topk2048 等条件的 decode 中，算子按物理 Q 选择启动核数，按有效 Q 分配 KV tile。物理 Q 为 1–16 时支持四路拆分。完整行直接输出，跨核分片以 FP32 合并。
+
+TND 输出尾部保留 padding 清零。安装当前构建后，可用以下命令验证普通调用与 NPU 图回放：
+
+```sh
+pytest tests/e2e/nightly/single_node/ops/singlecard_ops/test_sparse_flash_attention.py -k tnd_output_padding
+```
 
 ## 功能说明
 

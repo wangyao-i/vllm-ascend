@@ -115,6 +115,14 @@ class TestRlConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_op_early_start_configuration(self):
+        self.assertIsNone(AscendConfig().enable_op_early_start)
+        for value, expected in [(None, None), (True, True), (False, False), ("true", True), ("false", False)]:
+            with self.subTest(value=value):
+                self.assertIs(AscendConfig(enable_op_early_start=value).enable_op_early_start, expected)
+        with self.assertRaises(ValueError):
+            AscendConfig(enable_op_early_start="invalid")
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):

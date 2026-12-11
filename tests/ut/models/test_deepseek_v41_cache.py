@@ -46,6 +46,9 @@ from vllm_ascend.core.kv_cache_interface import (
     declared_kwarg,
     get_storage_block_size,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.deepseek_v41 import cache_config as v41_cache_config
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -625,7 +628,9 @@ def test_c2_builder_prepares_shared_store_mask(
         for builder in builders
     ]
     expected = torch.full((5, 2), -1, dtype=torch.int32)
-    coordinates = torch.tensor([[-1, -1], [0, 5], [0, 7], [2, 0], [2, 1]], dtype=torch.int32)
+    # Compressed slots 5 and 7 sit inside reserved block 0 (``storage_block_size``
+    # is 32 rows), so the builder drops them; 64 and 65 land in block 2.
+    coordinates = torch.tensor([[-1, -1], [-1, -1], [-1, -1], [2, 0], [2, 1]], dtype=torch.int32)
     expected[stored_rows] = coordinates[stored_rows]
     pointer = metadata[0].slot_mapping.data_ptr()
     for result in metadata:
@@ -634,13 +639,15 @@ def test_c2_builder_prepares_shared_store_mask(
     torch.testing.assert_close(common.slot_mapping, original_slots)
 
     # New metadata must update the captured address and retain position parity
-    # even when a padded slot happens to contain a valid physical coordinate.
+    # even when a padded slot happens to contain a valid physical coordinate. The
+    # slots stay in block 2 here: a reserved-block slot would mask the parity bit
+    # with the null-page skip instead of exercising it.
     common.positions = torch.tensor([3, 4, 6, 8, 10])
-    common.slot_mapping = torch.tensor([11, 11, 15, 129, 131])
+    common.slot_mapping = torch.tensor([131, 131, 133, 129, 135])
     common.num_actual_tokens = 5
     replay = builders[0].build(0, common, full_graph_mode=full_graph_mode)
     assert replay.slot_mapping.data_ptr() == pointer
-    assert replay.slot_mapping.tolist() == [[0, 5], [-1, -1], [-1, -1], [-1, -1], [-1, -1]]
+    assert replay.slot_mapping.tolist() == [[2, 1], [-1, -1], [-1, -1], [-1, -1], [-1, -1]]
     idle = builders[0].build(0, common, skip_ring_state_update=True)
     assert idle.slot_mapping.data_ptr() == pointer
     assert idle.slot_mapping.tolist() == [[-1, -1]] * 5
@@ -692,6 +699,92 @@ def test_compression_slot_mapping():
     slots = torch.tensor([-1, 0, 1, 62, 63, 320, 321, 383])
     assert compressed_slot_mapping(slots, 2).tolist() == [-1, -1, 0, -1, 31, -1, 160, 191]
     assert torch.equal(compressed_slot_mapping(slots, 1), slots)
+
+
+def test_scatter_cache_sk_uses_the_stride_aware_writer_without_the_sk_kernel(monkeypatch):
+    """A stack without the SK kernel keeps the packed page stride."""
+    calls = []
+    monkeypatch.setattr(dsa_v41, "_sk_cache_store_supported", lambda: False)
+    monkeypatch.setattr(dsa_v41, "write_dsa_cache", lambda cache, updates, slots: calls.append((cache, updates, slots)))
+
+    backing = torch.zeros(3 * 128, dtype=torch.float32)
+    cache = torch.as_strided(backing, size=(3, 4, 1, 2), stride=(32, 2, 2, 1))
+    values = torch.tensor([[9.0, 9.0], [7.0, 8.0]])
+    indices = torch.tensor([[-1, -1], [1, 3]], dtype=torch.int32)
+
+    scatter_cache_sk(cache, indices, values)
+
+    stored, updates, slots = calls[0]
+    # The 4-D plane is what carries the page stride; squeezing it here would
+    # make the writer address the wrong rows.
+    assert stored.shape == (3, 4, 1, 2)
+    assert stored.stride() == (32, 2, 2, 1)
+    torch.testing.assert_close(updates, values)
+    torch.testing.assert_close(slots, indices)
+
+
+@pytest.mark.parametrize(
+    "device_type,contract,dtype,scale_dtype",
+    [
+        (AscendDeviceType.A6, True, torch.float8_e4m3fn, torch.float32),
+        (AscendDeviceType.A3, False, torch.int8, torch.float16),
+        (AscendDeviceType.A2, False, torch.int8, torch.float16),
+        # The packed A5 ABI has its own layout and keeps the contract off.
+        (AscendDeviceType.A5, False, torch.uint8, torch.uint8),
+    ],
+)
+def test_index_cache_layout_follows_one_contract(monkeypatch, device_type, contract, dtype, scale_dtype):
+    """The cache plane and the indexer write path must make the same choice.
+
+    Both ask ``indexer_fp8_cache_contract``; a divergence would convert values
+    numerically instead of copying bytes and only show up as accuracy drift.
+    """
+    monkeypatch.setattr(
+        v41_cache_config,
+        "get_current_hardware_profile",
+        lambda: get_hardware_profile(device_type),
+    )
+
+    assert v41_cache_config.indexer_fp8_cache_contract() is contract
+    spec = v41_cache_config.make_index_cache_spec(block_size=128, head_size=128, compress_ratio=2)
+    assert spec.dtype is dtype
+    assert spec.scale_dtype is scale_dtype
+
+
+def test_in_place_weight_reload_refills_the_padded_hc_fn_buffer():
+    """Reloads keep the Parameter object, so the padded buffer is refilled in place.
+
+    ``param.data.copy_`` writes every value without moving ``_version`` or
+    ``data_ptr``; loaders and sleep/wake restores therefore call
+    ``reset_hc_pre_cache``. The buffer itself is kept because its address is an
+    input of the captured full graph, and a replay reads memory, not Python.
+    """
+    from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, _hc_pre_pad_scale
+
+    layer = object.__new__(DeepseekV41DecoderLayer)
+    layer.hc_mult = 4
+    layer._hc_fn_pad_cache = None
+    # The cached buffer is the zero-padded weight times ``sqrt(dim / (dim + pad))``,
+    # the compensation the padded RMS denominator needs.
+    fold = _hc_pre_pad_scale(4, 2)
+    hc_fn = torch.zeros(2, 4 * 4)
+    first = layer._padded_hc_fn(hc_fn, 4, 2)
+    assert layer._padded_hc_fn(hc_fn, 4, 2) is first
+
+    with torch.no_grad():
+        hc_fn.data.copy_(torch.ones_like(hc_fn))
+    layer.reset_hc_pre_cache()
+    second = layer._padded_hc_fn(hc_fn, 4, 2)
+    assert second is first, "the captured buffer address must stay stable"
+    padded = second.view(2, 4, 6)
+    torch.testing.assert_close(padded[:, :, :4], torch.full((2, 4, 4), fold))
+    torch.testing.assert_close(padded[:, :, 4:], torch.zeros(2, 4, 2))
+
+    # Replacing the storage keeps the same buffer too.
+    hc_fn.data = torch.full((2, 4 * 4), 2.0)
+    third = layer._padded_hc_fn(hc_fn, 4, 2)
+    assert third is first
+    torch.testing.assert_close(third.view(2, 4, 6)[:, :, :4], torch.full((2, 4, 4), 2.0 * fold))
 
 
 def test_candidate_blocks_pin_partial_tail_and_drop_unreachable_blocks():
@@ -781,8 +874,10 @@ def test_slot_mapping_is_shared_per_compatible_cache_group(config, runtime):
     ).build(0, common, common_v41_metadata=full_group_metadata)
 
     assert long_metadata.slot_mapping.data_ptr() == index_metadata.slot_mapping.data_ptr()
+    # Slot 1 completes compressed slot 0, which lives in reserved block 0, so it is
+    # dropped; slot 65 completes compressed slot 32 and stays writable.
     assert long_metadata.slot_mapping.tolist() == [
-        [0, 0],
+        [-1, -1],
         [-1, -1],
         [1, 0],
         [-1, -1],
@@ -827,9 +922,10 @@ def test_compressed_metadata_exposes_original_and_cache_coordinates(config, runt
     spec = specs["model.layers.2.self_attn.long_kv_cache"]
     builder = AscendDSAV41MetadataBuilder(spec, [], runtime, torch.device("cpu"))
     # Request 0 starts halfway through a compression pair; request 1 ends
-    # with an incomplete pair. Only completed pairs become cache rows.
+    # with an incomplete pair. Only completed pairs become cache rows, and the
+    # slots sit outside reserved block 0 so the pairs stay visible.
     common = SimpleNamespace(
-        slot_mapping=torch.tensor([1, 2, 3, 65, 66]),
+        slot_mapping=torch.tensor([97, 98, 99, 65, 66]),
         positions=torch.tensor([1, 2, 3, 1, 2]),
         block_table_tensor=torch.tensor([[5, 7], [9, 0]]),
         query_start_loc=torch.tensor([0, 3, 5]),
@@ -849,10 +945,12 @@ def test_compressed_metadata_exposes_original_and_cache_coordinates(config, runt
     assert metadata.cache_seq_lens.tolist() == [2, 1]
     assert metadata.cmp_residual.tolist() == [0, 1]
     assert metadata.max_cache_seq_len == 2
+    # The completed pairs map to compressed slots 48, 49 and 32, i.e. block 1 rows
+    # 16, 17 and 0; the incomplete pairs stay at the skip marker.
     assert metadata.slot_mapping.tolist() == [
-        [0, 0],
+        [1, 16],
         [-1, -1],
-        [0, 1],
+        [1, 17],
         [1, 0],
         [-1, -1],
     ]
@@ -963,14 +1061,17 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
     monkeypatch.setattr(dsa_v41, "compressed_slot_mapping", compressed_slots)
     monkeypatch.setattr(dsa_v41, "get_cos_and_sin_dsa", rope)
 
-    def native_metadata(*args, **kwargs):
-        lengths = kwargs.get("seqused_ori_kv", kwargs.get("seqused_k"))
-        return torch.full(
-            (dsa_v41.V41_METADATA_BUFFER_SIZE,), int(lengths.sum()) + kwargs["cmp_ratio"], dtype=torch.int32
-        )
+    def native_metadata(size):
+        def build(*args, **kwargs):
+            lengths = kwargs.get("seqused_ori_kv", kwargs.get("seqused_k"))
+            return torch.full((size,), int(lengths.sum()) + kwargs["cmp_ratio"], dtype=torch.int32)
 
-    smla = Mock(side_effect=native_metadata)
-    qli = Mock(side_effect=native_metadata)
+        return build
+
+    # The published SMLA buffer follows the profile (2048 on A6) while the in-tree
+    # QLI metadata keeps its fixed 1024-int32 layout.
+    smla = Mock(side_effect=native_metadata(dsa_v41.get_current_hardware_profile().smla_metadata_size))
+    qli = Mock(side_effect=native_metadata(dsa_v41.V41_METADATA_BUFFER_SIZE))
     monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", qli, raising=False)
     for group_builders in builders:
@@ -1627,3 +1728,52 @@ def test_swa_cache_uses_configured_block_size(block_size, monkeypatch):
 
     assert cache.block_size == block_size
     assert cache.get_kv_cache_spec(None).block_size == block_size
+
+
+def test_reserved_null_page_slots_are_skipped():
+    """Compressed slots inside reserved block 0 must never reach the cache.
+
+    ``storage_block_size`` counts compressed rows per scheduler block, so the
+    null page owns ``[0, storage_block_size)`` and the first slot of the next
+    block stays writable.
+    """
+    slots = torch.tensor([-1, 0, 31, 32, 100], dtype=torch.int64)
+
+    assert dsa_v41._skip_null_page_slots(slots, 32).tolist() == [-1, -1, -1, 32, 100]
+
+
+def test_compressed_slot_coordinates_skip_the_reserved_page():
+    """The builder wiring, not just the helper, must drop the null page.
+
+    Two complete compression groups in a ratio-2 plane with a storage block of
+    4 rows: original slot 7 completes compressed slot 3 (last row of the
+    reserved page) and slot 9 completes compressed slot 4 (first row of block
+    1). Masks written as ``storage_block_size // compress_ratio`` would keep
+    slot 3 and still address block 0.
+    """
+    builder = SimpleNamespace(
+        _uses_a5_packed_cache=False,
+        _device_backend=None,
+        _slot_mapping_2d=torch.full((2, 2), -1, dtype=torch.int32),
+        _flat_slot_mapping=torch.full((2,), -1, dtype=torch.int64),
+        common_v41_metadata={},
+    )
+    request = SimpleNamespace(
+        cache_kind="long_kv",
+        compress_ratio=2,
+        storage_block_size=4,
+        is_compressor_state=False,
+        num_input_tokens=2,
+        num_actual_reqs=1,
+        num_actual_tokens=2,
+        positions=torch.tensor([1, 1]),
+    )
+    common = SimpleNamespace(
+        slot_mapping=torch.tensor([7, 9]),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+    )
+
+    AscendDSAV41MetadataBuilder._build_cache_slots(builder, common, request)
+
+    assert request.slot_mapping.tolist() == [[-1, -1], [1, 0]]
+    assert request.flat_slot_mapping.tolist() == [-1, 4]

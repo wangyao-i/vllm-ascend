@@ -64,6 +64,11 @@ public:
 
 private:
     __aicore__ inline void ProcessMainLoop();
+    __aicore__ inline uint32_t GetSplitQueryCount();
+    __aicore__ inline void ProcessBalancedDecode();
+    __aicore__ inline bool CanWriteKvToL1(const RunInfo& info);
+    uint32_t balancedQueries = 0;
+    __gm__ float* balancedPartials = nullptr;
     __aicore__ inline void InitGlobalBuffer(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
         __gm__ uint8_t *queryRope, __gm__ uint8_t *keyRope, __gm__ uint8_t *sparseIndices,
         __gm__ uint8_t *blockTable, __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
@@ -77,7 +82,8 @@ private:
                                       int64_t s2LoopLimit, int64_t multiCoreInnerIdx);
     __aicore__ inline void ComputeBmm1Tail(RunInfo &runInfo, RunParamStr &runParam);
     __aicore__ inline void InitUniqueConstInfo();
-    __aicore__ inline void ComputeAxisIdxByBnAndGs1(int64_t bnIndex, int64_t gS1Index, RunParamStr &runParam);
+    __aicore__ inline void ComputeAxisIdxByBnAndGs1(int64_t bnIndex, int64_t gS1Index, int32_t mHalf,
+                                                    RunParamStr &runParam);
     __aicore__ inline void InitUniqueRunInfo(const RunParamStr &runParam, RunInfo &runInfo);
 
     __aicore__ inline void InitCalcParamsEach();
@@ -139,13 +145,21 @@ template <typename CubeBlockType, typename VecBlockType>
     __gm__ uint8_t *gmTiling, TPipe *tPipe)
 {
     fa_base_matmul::idCounterNum = 0;
-    constInfo.subBlockIdx = GetSubBlockIdx();
+    // A6 runs MIX_AIC_1_1: one AIV per AIC, so there is no "second half" AIV.
+    constInfo.subBlockIdx = (AIV_PER_AIC == 1) ? 0 : GetSubBlockIdx();
     if ASCEND_IS_AIC {
         this->aicIdx = GetBlockIdx();
         constInfo.aivIdx = 0;
     } else {
         constInfo.aivIdx = GetBlockIdx();
-        this->aicIdx = constInfo.aivIdx >> 1;
+        if constexpr (AIV_PER_AIC == 1) {
+            // Block i of the AIV launcher is paired with block i of the AIC
+            // launcher. The historical >>1 mapping would make AIV 2p and 2p+1
+            // both claim AIC p, leaving AIC p >= coreNum/2 with no partner.
+            this->aicIdx = static_cast<int32_t>(constInfo.aivIdx);
+        } else {
+            this->aicIdx = constInfo.aivIdx >> 1;
+        }
         this->tilingData = tiling;
     }
 
@@ -166,9 +180,7 @@ template <typename CubeBlockType, typename VecBlockType>
     }
     vecBlock.CleanOutput(attentionOut, softmaxMax, softmaxSum, constInfo);
     /* cube侧不依赖sharedParams的scalar前置 */
-    InitMMResBuf(workspace);
     if ASCEND_IS_AIC {
-        cubeBlock.InitCubeBlock(pipe, l1BufferManager, query, queryRope);
         /* wait kfc message */
         CrossCoreWaitFlag<SYNC_MODE, PIPE_S>(15);
         auto tempTilingSSbuf = reinterpret_cast<__ssbuf__ uint32_t*>(0); // 从ssbuf的0地址开始拷贝
@@ -179,10 +191,21 @@ template <typename CubeBlockType, typename VecBlockType>
         }
     }
     this->ComputeConstexpr();
+    InitMMResBuf(workspace);
+    if ASCEND_IS_AIC {
+        cubeBlock.InitCubeBlock(pipe, l1BufferManager, query, queryRope);
+    }
     this->InitGlobalBuffer(query, key, value, queryRope, keyRope, sparseIndices, \
         blockTable, actualSeqLengthsQ, actualSeqLengths, softmaxMax, softmaxSum, \
         workspace, tiling, tPipe); // gm设置
-    this->InitCalcParamsEach();
+    if constexpr (AIV_PER_AIC == 1 && static_cast<uint32_t>(TEMPLATE_MODE) == A6_DECODE_TEMPLATE) {
+        balancedQueries = GetSplitQueryCount();
+        balancedPartials = reinterpret_cast<__gm__ float*>(workspace +
+            static_cast<uint64_t>(GetBlockNum()) * 3 * 128 * 576 * sizeof(Q_T));
+    }
+    if (!balancedQueries) {
+        this->InitCalcParamsEach();
+    }
     this->InitLocalBuffer();
 }
 
@@ -224,6 +247,10 @@ void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType>::InitCalcParamsE
 
     if constexpr (IS_SPLIT_G) {
         maxS2LoopCnt = avgBaseNum * (constInfo.sparseBlockCount + constInfo.s2BaseSize - 1) / constInfo.s2BaseSize;
+        if constexpr (AIV_PER_AIC == 1) {
+            // Every M block is replayed mPasses times by the single AIV.
+            maxS2LoopCnt *= constInfo.mPasses;
+        }
     }
 
     if (aicIdx >= usedCoreNum) {
@@ -345,10 +372,14 @@ template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void
 SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType>::InitMMResBuf(__gm__ uint8_t *workspace)
 {
-    uint32_t mm1ResultSize = constInfo.s1BaseSize / CV_RATIO * constInfo.s2BaseSize * sizeof(T);
-    uint32_t mm2ResultSize = constInfo.s1BaseSize / CV_RATIO * 512 * sizeof(T);
+    // Each cube tile feeds two 32-row vector passes on A6 G64.
+    const uint32_t groups = (AIV_PER_AIC == 1 && !IS_SPLIT_G && constInfo.gSize == 64) ? 2 : 1;
+    uint32_t mm1ResultSize = groups * constInfo.s1BaseSize / CV_RATIO * constInfo.s2BaseSize * sizeof(T);
+    uint32_t mm2ResultSize = groups * constInfo.s1BaseSize / CV_RATIO * 512 * sizeof(T);
     uint32_t mm2LeftSize = constInfo.s1BaseSize * constInfo.s2BaseSize * sizeof(Q_T);
-    uint32_t mm1RightSize = constInfo.s2BaseSize * 576 * sizeof(Q_T);
+    // Capacity stays 576 wide even for NoPE: ProcessVec1 writes the probability
+    // tile into the rope columns after the 512-wide V block.
+    uint32_t mm1RightSize = constInfo.s2BaseSize * 576U * sizeof(Q_T);
     l1BufferManager.Init(pipe, 524288); // 512 * 1024
     // 保存p结果的L1内存必须放在第一个L1 policy上，保证和vec申请的地址相同
     l1RightBuffers.Init(l1BufferManager, mm1RightSize);
@@ -380,6 +411,8 @@ SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType>::InitMMResBuf(__gm__ 
         bmm1Buffers.Get().SetCrossCore();
     }
 
+    // Keep the 576-wide stride so the GM triple buffer matches the host tiling
+    // workspace formula; NoPE packs only the first 512 columns of each row.
     uint32_t v0ResSize = constInfo.s2BaseSize * 576U * sizeof(Q_T);
     int64_t totalOffset;
     if constexpr (IS_SPLIT_G) {
@@ -420,7 +453,7 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
     constInfo.s2Size = sharedParams.s2Size;
     constInfo.dSize = sharedParams.dSize;
     constInfo.dSizeVInput = sharedParams.dSizeVInput;
-    constInfo.dSizeRope = 64;
+    constInfo.dSizeRope = NO_ROPE ? 0 : 64;
     constInfo.dSizeNope = 512;
     constInfo.tileSize = sharedParams.tileSize;
     constInfo.sparseBlockCount = sharedParams.sparseBlockCount;
@@ -429,6 +462,17 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
     constInfo.oriWinLeft = sharedParams.oriWinLeft;
     constInfo.oriWinRight = sharedParams.oriWinRight;
     constInfo.sparseMode = sharedParams.oriMaskMode;
+    // One vector pass covers at most s1BaseSize / CV_RATIO M rows of the
+    // 1:2-sized pipeline (32 of 64). On A6 a single AIV owns the whole AIC,
+    // so an M block wider than that budget is covered by several passes.
+    {
+        uint32_t mBase = constInfo.gSize;
+        if constexpr (IS_SPLIT_G) {
+            mBase >>= 1;
+        }
+        // Keep each A6 pass within the 32-row UB budget.
+        constInfo.mPasses = (AIV_PER_AIC == 1 && mBase >= 2) ? 2U : 1U;
+    }
     constInfo.s1S2 = constInfo.s1Size * constInfo.s2Size;
     constInfo.gS1 = constInfo.gSize * constInfo.s1Size;
     constInfo.n2G = constInfo.n2Size * constInfo.gSize;
@@ -490,7 +534,165 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
         SyncAll<false>();
     }
 
-    ProcessMainLoop();
+    if constexpr (AIV_PER_AIC == 1 && static_cast<uint32_t>(TEMPLATE_MODE) == A6_DECODE_TEMPLATE) {
+        if (balancedQueries != 0) {
+            ProcessBalancedDecode();
+        } else {
+            ProcessMainLoop();
+        }
+    } else {
+        ProcessMainLoop();
+    }
+    if constexpr (AIV_PER_AIC == 1) {
+        if ASCEND_IS_AIV {
+            vecBlock.UninitLocalBuffer();
+        }
+        if ASCEND_IS_AIC {
+            cubeBlock.UninitLocalBuffer();
+            // Match the initial credits of both QK slots and the PV slot.
+            bmm1Buffers.Get().WaitCrossCore();
+            bmm1Buffers.Get().WaitCrossCore();
+            bmm2Buffers.Get().WaitCrossCore();
+        }
+    }
+}
+
+template <typename CubeBlockType, typename VecBlockType>
+__aicore__ inline uint32_t SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType>::GetSplitQueryCount()
+{
+    using namespace SFABalancedDecode;
+    int32_t previous = 0;
+    for (uint32_t b = 0; b < constInfo.bSize; ++b) {
+        const int32_t end = actualSeqQlenAddr[b];
+        if (end < previous || end > static_cast<int32_t>(constInfo.s1Size) ||
+            (end > previous && actualSeqKvlenAddr[b] < static_cast<int32_t>(INDEX_COUNT) + (end - previous) - 1)) {
+            return 0;
+        }
+        previous = end;
+    }
+    if (!HasUsefulTileBudget(previous, constInfo.s1Size)) {
+        return 0;
+    }
+    for (int32_t q = 0; q < previous; ++q) {
+        if (sparseIndicesGm.GetValue((static_cast<int64_t>(q) + 1) * INDEX_COUNT - 1) < 0) {
+            return 0;
+        }
+    }
+    return previous;
+}
+
+template <typename CubeBlockType, typename VecBlockType>
+__aicore__ inline bool SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType>::CanWriteKvToL1(const RunInfo& info)
+{
+    if constexpr (AIV_PER_AIC == 1 && !IS_SPLIT_G && isPa && LAYOUT_T == SFA_LAYOUT::TND &&
+                  KV_LAYOUT_T == SFA_LAYOUT::PA_BSND && IsSameType<Q_T, bfloat16_t>::value) {
+        if (sharedParams.dSizeRope != 64 || sharedParams.gSize != 64 || sharedParams.s1Size <= 32 ||
+            sharedParams.oriBlockSize != 128 || constInfo.sparseBlockSize != 1 || constInfo.sparseMode != 3 ||
+            info.s2RealSize != 128 || info.s2StartIdx != 0 || actualSeqQlenAddr == nullptr) {
+            return false;
+        }
+        const int64_t last = (info.s2LoopCount + 1) * 128 - 1;
+        const int64_t row = (info.boIdx ? actualSeqQlenAddr[info.boIdx - 1] : 0) + info.s1oIdx;
+        return last < constInfo.sparseBlockCount && sparseIndicesGm.GetValue(row * constInfo.sparseBlockCount + last) >= 0;
+    }
+    return false;
+}
+
+template <typename CubeBlockType, typename VecBlockType>
+__aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType>::ProcessBalancedDecode()
+{
+    using namespace SFABalancedDecode;
+    constexpr uint32_t RING_SIZE = 3;
+    RunInfo tiles[RING_SIZE]{};
+    uint32_t residentStatsBank = 0;
+    RunParamStr fragment{};
+    const uint32_t coreCapacity = TilesPerCore(balancedQueries, constInfo.s1Size);
+    const uint64_t workSize = static_cast<uint64_t>(balancedQueries) * TILES_PER_QUERY;
+    const uint64_t firstWork = Min(static_cast<uint64_t>(aicIdx) * coreCapacity, workSize);
+    const uint64_t endWork = Min(firstWork + coreCapacity, workSize);
+    const uint32_t tilesPerCore = endWork - firstWork;
+    uint32_t firstTile = 0;
+    uint32_t tileCount = 0;
+    uint32_t fragmentNumber = 0;
+    uint32_t batch = 0;
+    uint32_t batchStart = 0;
+    uint32_t batchEnd = actualSeqQlenAddr[0];
+    for (uint32_t task = 0; task < tilesPerCore + PRELOAD_NUM; ++task) {
+        if (task < tilesPerCore) {
+            const uint64_t work = firstWork + task;
+            const uint32_t query = work / TILES_PER_QUERY;
+            const uint32_t queryTile = work % TILES_PER_QUERY;
+            if (task == 0 || queryTile == 0) {
+                firstTile = queryTile;
+                tileCount = Min(TILES_PER_QUERY - firstTile, endWork - work);
+                ++fragmentNumber;
+                while (query >= batchEnd) {
+                    batchStart = batchEnd;
+                    batchEnd = actualSeqQlenAddr[++batch];
+                }
+                fragment.boIdx = batch;
+                fragment.n2oIdx = 0;
+                fragment.qSNumInOneBlock = 1;
+                ComputeParamBatch<TEMPLATE_INTF_ARGS>(fragment, constInfo, actualSeqQlenAddr, actualSeqKvlenAddr);
+                const uint32_t queryInBatch = query - batchStart;
+                ComputeAxisIdxByBnAndGs1(fragment.boIdx, queryInBatch, 0, fragment);
+                ComputeParamS1<TEMPLATE_INTF_ARGS>(fragment, constInfo, queryInBatch, 0, actualSeqQlenAddr);
+                fragment.s2LineStartIdx = 0;
+                fragment.s2LineEndIdx = tileCount * TILE_ROWS;
+                fragment.kvLoopEndIdx = tileCount;
+                fragment.s2LoopEndIdx = tileCount;
+            }
+            const uint32_t ring = task % RING_SIZE;
+            RunInfo& info = tiles[ring];
+            SetRunInfo(info, fragment, task, queryTile - firstTile, tileCount - 1, fragmentNumber);
+            const uint32_t firstOwner = static_cast<uint64_t>(query) * TILES_PER_QUERY / coreCapacity;
+            const uint32_t lastOwner = (static_cast<uint64_t>(query + 1) * TILES_PER_QUERY - 1) / coreCapacity;
+            const uint32_t part = aicIdx - firstOwner;
+            info.kvInL1 = true;
+            info.firstKvTile = firstTile;
+            info.retainFragment = part == 0 && lastOwner != firstOwner;
+            info.remoteFragment = part == 0 ? nullptr : balancedPartials +
+                static_cast<uint64_t>(RemotePartialSlot(aicIdx, coreCapacity)) * PARTIAL_ELEMENTS;
+            if (info.retainFragment) {
+                residentStatsBank = info.multiCoreIdxMod2;
+            }
+            if ASCEND_IS_AIC {
+                cubeBlock.IterateBmm1(bmm1Buffers.Get(), l1RightBuffers.Get(), v0ResGmBuffers.Get(), info,
+                                      constInfo);
+            } else {
+                vecBlock.ProcessVec0(l1RightBuffers.Get(), v0ResGmBuffers.Get(), info, constInfo, 0);
+            }
+        }
+        if (task > 0 && task <= tilesPerCore) {
+            RunInfo& info = tiles[(task - 1) % RING_SIZE];
+            if ASCEND_IS_AIV {
+                vecBlock.ProcessVec1(l1RightBuffers.GetReused(), bmm1Buffers.Get(), info, constInfo);
+            } else {
+                cubeBlock.IterateBmm2(bmm2Buffers.Get(), l1RightBuffers, l1RightBuffers.GetReused(), info, constInfo);
+            }
+        }
+        if (task > 1) {
+            if ASCEND_IS_AIV {
+                const uint32_t ring = (task - 2) % RING_SIZE;
+                vecBlock.ProcessVec2(bmm2Buffers.Get(), tiles[ring], constInfo);
+            }
+        }
+    }
+    if ASCEND_IS_AIV {
+        vecBlock.FinishBalancedPartial();
+        SyncAll();
+        // Whole queries were written directly. Only the final split query can
+        // belong to this core and still require a peer result.
+        if (tilesPerCore != 0) {
+            const uint32_t query = (endWork - 1) / TILES_PER_QUERY;
+            const uint32_t firstOwner = static_cast<uint64_t>(query) * TILES_PER_QUERY / coreCapacity;
+            const uint32_t lastOwner = (static_cast<uint64_t>(query + 1) * TILES_PER_QUERY - 1) / coreCapacity;
+            if (firstOwner == aicIdx && lastOwner != aicIdx) {
+                vecBlock.MergeBalancedQuery(balancedPartials, query, constInfo, coreCapacity,
+                                            lastOwner - aicIdx + 1, residentStatsBank, bmm2Buffers.Get());
+            }
+        }
+    }
 }
 
 template <typename CubeBlockType, typename VecBlockType>
@@ -549,11 +751,20 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
             this->actualSeqQlenAddr, this->actualSeqKvlenAddr);
         ComputeS1LoopInfo<TEMPLATE_INTF_ARGS>(runParam, this->constInfo, lastBN, nextGs1Idx, gS1StartIdx);
 
-        int64_t gS1LoopEnd = lastBN ? (runParam.gs1LoopEndIdx + PRELOAD_NUM) : runParam.gs1LoopEndIdx;
-        for (int64_t gS1Index = runParam.gs1LoopStartIdx; gS1Index < gS1LoopEnd; gS1Index++) {
+        const bool shareQK = AIV_PER_AIC == 1 && !IS_SPLIT_G && constInfo.gSize == 64;
+        const int64_t mPasses = shareQK ? 1 : static_cast<int64_t>(constInfo.mPasses);
+        // Flatten (gS1, pass) into one pipeline duty cycle. On A6 mPasses is 2,
+        // so the single AIV replays the 1:2-sized vector pipeline once per half
+        // of the M block without changing any UB/L1 buffer size. PRELOAD_NUM
+        // drain iterations are appended in pipeline units, not M-block units.
+        int64_t gS1LoopEnd = lastBN ? (runParam.gs1LoopEndIdx * mPasses + PRELOAD_NUM)
+                                    : runParam.gs1LoopEndIdx * mPasses;
+        for (int64_t flatIdx = runParam.gs1LoopStartIdx * mPasses; flatIdx < gS1LoopEnd; flatIdx++) {
+            const int64_t gS1Index = flatIdx / mPasses;
+            const int32_t mHalf = static_cast<int32_t>(flatIdx % mPasses);
             bool notLastTwoLoop = true;
             if (lastBN) {
-                int32_t extraGS1 = gS1Index - runParam.gs1LoopEndIdx;
+                int32_t extraGS1 = static_cast<int32_t>(flatIdx - runParam.gs1LoopEndIdx * mPasses);
                 switch (extraGS1) {
                     case 0:
                         notLastTwoLoop = false;
@@ -567,9 +778,9 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
                 }
             }
             if (notLastTwoLoop) {
-                this->ComputeAxisIdxByBnAndGs1(bnIdx, gS1Index, runParam);
+                this->ComputeAxisIdxByBnAndGs1(bnIdx, gS1Index, mHalf, runParam);
                 bool s1NoNeedCalc = ComputeParamS1<TEMPLATE_INTF_ARGS>(
-                    runParam, this->constInfo, gS1Index, this->actualSeqQlenAddr);
+                    runParam, this->constInfo, gS1Index, mHalf, this->actualSeqQlenAddr);
                 // s1和s2有任意一个不需要算, 则continue, 如果是当前核最后一次循环，则补充计算taskIdx+2的部分
                 bool s2NoNeedCalc =
                     ComputeS2LoopInfo<TEMPLATE_INTF_ARGS>(runParam, this->constInfo);
@@ -610,6 +821,7 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
                 if (notLastTwoLoop) {
                     RunInfo &runInfo1 = runInfo[taskId % 3];
                     this->SetRunInfo(runInfo1, runParam, taskId, s2LoopCount, s2LoopLimit, multiCoreInnerIdx);
+                    runInfo1.kvInL1 = CanWriteKvToL1(runInfo1);
                     if ASCEND_IS_AIC {
                         this->cubeBlock.IterateBmm1(this->bmm1Buffers.Get(),
                             this->l1RightBuffers.Get(), v0ResGmBuffers.Get(), runInfo1, this->constInfo);
@@ -663,7 +875,7 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
 
 template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType>::ComputeAxisIdxByBnAndGs1(
-    int64_t bnIndex, int64_t gS1Index, RunParamStr &runParam)
+    int64_t bnIndex, int64_t gS1Index, int32_t mHalf, RunParamStr &runParam)
 {
     // GS1合轴, 不切G, 只切S1
     runParam.s1oIdx = gS1Index * runParam.qSNumInOneBlock;
@@ -671,6 +883,18 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
         runParam.goIdx = (aicIdx % 2 == 0) ? 0 : 64; // N1=128场景，相邻cube核处理一个s1，第一个cube核承担0-63行g，第二个cube核承担后64行g
     } else {
         runParam.goIdx = 0;
+    }
+    // A6 keeps a single AIV per AIC. When the M block of this core is wider
+    // than one pipeline pass, pass mHalf covers the next slice of the g axis.
+    if constexpr (AIV_PER_AIC == 1) {
+        if (this->constInfo.mPasses > 1) {
+            uint32_t mBase = this->constInfo.gSize;
+            if constexpr (IS_SPLIT_G) {
+                mBase >>= 1;
+            }
+            const uint32_t passRows = (mBase + this->constInfo.mPasses - 1) / this->constInfo.mPasses;
+            runParam.goIdx += static_cast<int64_t>(mHalf) * static_cast<int64_t>(passRows);
+        }
     }
 }
 
@@ -726,6 +950,7 @@ __aicore__ inline void SparseFlashAttentionKernelMla<CubeBlockType, VecBlockType
     runInfo.mRealSize = runParam.mRealSize;
     runInfo.halfMRealSize = runParam.halfMRealSize;
     runInfo.firstHalfMRealSize = runParam.firstHalfMRealSize;
+    runInfo.fullMRealSize = runParam.fullMRealSize;
 
     runInfo.vec2S1BaseSize = runInfo.halfS1RealSize;
     runInfo.vec2MBaseSize = runInfo.halfMRealSize;

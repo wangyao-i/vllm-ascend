@@ -1,0 +1,4 @@
+pr: 68
+entries:
+  - category: config
+    text: A6 now prefers the installed FLA GDN operator for eligible BF16 prefill batches with PCP=1, using the existing generic fallback paths when unavailable.

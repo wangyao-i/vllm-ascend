@@ -89,6 +89,9 @@ class HardwareCapability(Enum):
     DSV41_PACKED_CACHE = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
     ENGRAM_UNROTATED_GATE = auto()
+    # The Triton Engram gate kernel compiles on this stack. A6's bishengir
+    # cannot lower it, so it keeps the documented PyTorch fallback.
+    ENGRAM_TRITON_GATE = auto()
     # Decode native FP8 codes and E8M0 group scales in Engram table lookups.
     ENGRAM_MXFP8 = auto()
     # Enable dynamic-MX norm fusion and the associated ``wo_a`` weight-layout contract.
@@ -119,6 +122,9 @@ class HardwareCapability(Enum):
     GRAPH_MM_REDUCE_SCATTER_FUSION = auto()
     # Register the FX graph rewrite that fuses the supported muls-plus-add pattern.
     GRAPH_MULS_ADD_FUSION = auto()
+    # Out-of-place torch._foreach_add (aclnnForeachAddListV2). The in-place V1
+    # form exists on every generation; only V2 is missing on A6.
+    FOREACH_ADD_V2 = auto()
     # Register the FX graph rewrites for supported RMSNorm-plus-quant patterns.
     GRAPH_NORM_QUANT_FUSION = auto()
     # Register the FX graph rewrite that fuses q/k RMSNorm, RoPE and the weight-less
@@ -131,6 +137,7 @@ class HardwareCapability(Enum):
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
     LOCAL_KV_COMM_RESOURCE = auto()
+    DISABLE_OP_EARLY_START = auto()
     # Use vLLM-Ascend's custom BGMV/SGMV LoRA kernels when rank constraints also pass.
     LORA_CUSTOM_OPS = auto()
     # Use the token-fused MLA cache protocol for eligible FlashMLA models.
@@ -271,6 +278,14 @@ class HardwareProfile:
     # query length to work around native operator numerical failures. None
     # retains native dispatch; this is a stack workaround, not a silicon limit.
     gdn_fixed_spec_recurrent_fallback_min_query_len: int | None = None
+    # Number of int32 elements the packaged SparseFlashMla metadata operator
+    # accepts. The value is fixed by the delivered operator ABI, not the model.
+    smla_metadata_size: int = 1024
+    # Switch for routing the DeepSeek-V4.1 mHC pre-mix through the delivered
+    # ``mhc_pre_sinkhorn`` operator: 1 keeps the in-tree ``npu_hc_pre_v3`` call,
+    # any larger value takes the delivered path (which pads the mixed projection
+    # to 7168 itself). The number is not used as an alignment.
+    hc_pre_width_alignment: int = 1
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -290,6 +305,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
         HardwareCapability.GRAPH_QKV_NORM_ROPE_FUSION,
         HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
@@ -332,6 +348,7 @@ _A5_CAPABILITIES = frozenset(
         HardwareCapability.DSV41_PACKED_CACHE,
         HardwareCapability.ENGRAM_UNROTATED_GATE,
         HardwareCapability.ENGRAM_MXFP8,
+        HardwareCapability.ENGRAM_TRITON_GATE,
         HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
         HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
         HardwareCapability.FLA_GDN_PREFILL,
@@ -340,6 +357,7 @@ _A5_CAPABILITIES = frozenset(
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
         HardwareCapability.LOCAL_KV_COMM_RESOURCE,
         HardwareCapability.LORA_CUSTOM_OPS,
@@ -363,7 +381,18 @@ _A5_CAPABILITIES = frozenset(
 # A6-ADAPT: no compiled extension on A6
 _A6_UNSUPPORTED_CAPABILITIES = frozenset(
     {
-        HardwareCapability.FLA_GDN_PREFILL,
+        # A6 does not register the A5 packed-cache ops (DeviceOperator base
+        # returns None), and the packed write path needs SCATTER_ND_CACHE_STORE
+        # which A6 also lacks. Leaking this capability built uint8 A5-layout
+        # caches on A6 that the non-packed execution path (npu_sparse_flash_mla
+        # wants bf16/fp8) rejected.
+        HardwareCapability.DSV41_PACKED_CACHE,
+        # bishengir cannot select a vector intrinsic for the Engram gate kernel
+        # on A6, so the gate keeps the documented PyTorch fallback there.
+        HardwareCapability.ENGRAM_TRITON_GATE,
+        # Use generic cache writes without changing tensor views or dtypes.
+        HardwareCapability.SCATTER_ND_CACHE_STORE,
+        HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
         # A6-ASC-FUSION: custom ops are available again. The kernel library
@@ -376,6 +405,14 @@ _A6_UNSUPPORTED_CAPABILITIES = frozenset(
         # (AclOpKernelInit failed) on A6's CANN 9.2.0. The in-place V1 variant
         # works; only the out-of-place V2 form is missing.
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        # The current A6 CANN MatMul+ReduceScatter kernel rejects the fusion pass's
+        # AIV communication mode. Sequence parallelism can use the unfused ops.
+        HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
+        # Only the out-of-place V2 form is missing; the in-place V1 form works.
+        # GRAPH_MULS_ADD_FUSION itself stays available: the muls_add pass now
+        # registers just the plain mul+add patterns on A6, and those never trace a
+        # torch._foreach_add (see MulsAddFusionPass).
+        HardwareCapability.FOREACH_ADD_V2,
         # A6-ADAPT: no TopKTopP kernel
         # libopapi.so exports aclnnApplyTopKTopP, but the ascend960dt (and
         # ascend910_93) op package registers no TopKTopP binary, so
@@ -392,12 +429,13 @@ _A6_UNSUPPORTED_CAPABILITIES = frozenset(
         # Same as GemmaRmsNorm: no ascend960dt binary, so RMSNorm with residual
         # falls back to npu_add_rms_norm plus a bias add.
         HardwareCapability.ADD_RMS_NORM_BIAS_OP,
-        # A6-ADAPT: the fused Triton MRoPE kernel raises a vector core exception
-        # on A6. Attention falls back to split + RMSNorm + rotary_emb.
-        HardwareCapability.SPLIT_QKV_RMSNORM_MROPE,
     }
 )
-_A6_CAPABILITIES = _A5_CAPABILITIES - _A6_UNSUPPORTED_CAPABILITIES
+_A6_CAPABILITIES = (_A5_CAPABILITIES - _A6_UNSUPPORTED_CAPABILITIES) | {
+    HardwareCapability.DISABLE_OP_EARLY_START,
+    # Requires the Triton backend to use the A6 core counts for AutoBlockify.
+    HardwareCapability.SPLIT_QKV_RMSNORM_MROPE,
+}
 _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
 _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyType(
     {
@@ -493,6 +531,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DSV41_PACKED_CACHE,
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,
+                    HardwareCapability.ENGRAM_TRITON_GATE,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,
@@ -501,6 +540,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,
+                    HardwareCapability.FOREACH_ADD_V2,
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,
                     HardwareCapability.LOCAL_KV_COMM_RESOURCE,
                     HardwareCapability.LORA_CUSTOM_OPS,
@@ -523,9 +563,17 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             ),
         ),
         # Ascend960 (A6): silicon is close to A5. Reuse A5's validated
-        # capability set minus the ATB contracts A6 does not support.
+        # capability set minus ATB and the A5-only packed cache contracts.
         AscendDeviceType.A6: HardwareProfile(
             _device_type=AscendDeviceType.A6,
+            # CANN 9.3's packaged SparseFlashMla metadata rejects the 1024-int32
+            # buffer the 9.2 operator accepts.
+            smla_metadata_size=2048,
+            # A6 runs hc_pre through the delivered ``mhc_pre_sinkhorn`` operator,
+            # whose accepted widths are narrow: the model's native 5120 and the
+            # padded 8192 fail with EZ1008, 7168 runs. Only the "enabled" meaning
+            # of this value matters here.
+            hc_pre_width_alignment=4096,
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
             default_worker_cls=_DEFAULT_WORKER_CLS,
