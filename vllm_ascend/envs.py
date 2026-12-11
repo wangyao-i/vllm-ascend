@@ -29,6 +29,8 @@ from typing import Any
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Qwen4Exp QSA decode backend: 0 (default) uses GBSA; 1 gathers selected K/V. Non-sensitive.
+    "VLLM_ASCEND_QSA_GATHER_DECODE": lambda: bool(int(os.getenv("VLLM_ASCEND_QSA_GATHER_DECODE", "0"))),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
