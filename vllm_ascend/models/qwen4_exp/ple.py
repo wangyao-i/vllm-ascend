@@ -347,9 +347,10 @@ def patch_upstream_ple_short_conv() -> None:
     upstream_ple_layer.ple_conv = _ple_conv_ascend
 
     from .ple_embedding import AscendPLEHostEmbedding
-    from .ple_mxfp8 import MXFP8EmbeddingMethod, has_mxfp8_shards, load_mxfp8_shards
+    from .ple_mxfp8 import AscendPLEDeviceEmbedding, MXFP8EmbeddingMethod, has_mxfp8_shards, load_mxfp8_shards
 
     upstream_ple_layer.Qwen4ExpPLEPinnedHostEmbedding = AscendPLEHostEmbedding
+    upstream_ple_layer.Qwen4ExpPLEDeviceEmbedding = AscendPLEDeviceEmbedding
 
     original_attr = "_ascend_original_short_conv"
     if not hasattr(Qwen4ExpPLELayer, original_attr):

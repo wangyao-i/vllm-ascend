@@ -6,7 +6,13 @@ import re
 import torch
 from torch import nn
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEUnquantizedEmbeddingMethod
+from vllm.models.qwen4_exp.common.ngram_embedding import (
+    Qwen4ExpPLEDeviceEmbedding,
+    Qwen4ExpPLEUnquantizedEmbeddingMethod,
+)
+
+from vllm_ascend import envs
+from vllm_ascend.ops.triton.qwen4_exp.ple_lookup import lookup_mxfp8
 
 _GROUP_SIZE = 32
 _SHARD = re.compile(r"shard_(\d+)\.(weight|weight_scale)")
@@ -57,6 +63,36 @@ class MXFP8EmbeddingMethod(Qwen4ExpPLEUnquantizedEmbeddingMethod):
     def process_weights_after_loading(self, layer):
         if not getattr(layer, "_mx_expected", None) or layer._mx_seen != layer._mx_expected:
             raise ValueError("Incomplete MXFP8 PLE table")
+
+
+class AscendPLEDeviceEmbedding(Qwen4ExpPLEDeviceEmbedding):
+    def forward(self, ngram_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            not envs.VLLM_ASCEND_QWEN38_FUSE_PLE_LOOKUP
+            or not isinstance(self.embedding_method, MXFP8EmbeddingMethod)
+            or ngram_ids.device.type != "npu"
+            or self.tp_size == 1
+            or ngram_ids.dtype not in (torch.int32, torch.int64)
+            or not ngram_ids.is_contiguous()
+            or not self.weight.is_contiguous()
+            or not self.weight_scale.is_contiguous()
+        ):
+            return super().forward(ngram_ids)
+
+        slot_size, slot_offset = self._get_dp_gather_slot(ngram_ids.shape[0])
+        ids = self._gather_dp_ids(ngram_ids, slot_size).contiguous()
+        embeddings = lookup_mxfp8(
+            ids,
+            self.weight,
+            self.weight_scale,
+            self.value_lut,
+            self.scale_lut,
+            self.ple_output_dtype,
+            self.shard_indices,
+        )
+        if self.reduce_results:
+            embeddings = self.parallel_group.all_reduce(embeddings)
+        return self._select_embeddings(embeddings, ngram_ids.shape[0], slot_offset)
 
 
 def load_mxfp8_shards(module, weights, original_load_weights):
