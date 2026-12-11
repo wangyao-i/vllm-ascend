@@ -82,6 +82,7 @@ from vllm_ascend.utils import (
 from .cache_config import (
     make_mla_cache_spec,
     make_swa_cache_spec,
+    set_v41_a6_fp8_from_cache_config,
 )
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
@@ -580,6 +581,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
 
     def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False):
         block_size = cache_config.block_size
+        set_v41_a6_fp8_from_cache_config(cache_config)
         spec = make_swa_cache_spec(
             block_size=block_size,
             window_size=window_size,
@@ -722,6 +724,10 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.topology = topology
         self.shared_state = None
         self.prefix = prefix
+        # The cache layout has to be decided before the ops that speak it are
+        # resolved, otherwise the first layer picks the operands from a stale
+        # "not decided yet" answer.
+        set_v41_a6_fp8_from_cache_config(getattr(vllm_config, "cache_config", None))
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         width = config.head_dim
         self.softmax_scale = width**-0.5
@@ -1872,6 +1878,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        # ``requires_uncompiled_fallback`` resolves the ops right below, so the
+        # cache layout has to be recorded first: otherwise the answer is still
+        # "not decided yet" and every layer disagrees with this flag later.
+        set_v41_a6_fp8_from_cache_config(getattr(vllm_config, "cache_config", None))
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.
