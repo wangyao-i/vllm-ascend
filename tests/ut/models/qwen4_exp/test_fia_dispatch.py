@@ -2,6 +2,7 @@
 """Mask semantics and scheduler-shape coverage without requiring a native NPU."""
 
 import ast
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +22,16 @@ def _load_source(filename, namespace):
 
 
 @pytest.fixture
-def implementation():
-    namespace = {"torch": torch, "dataclass": dataclass, "__name__": __name__}
+def implementation(monkeypatch):
+    for flag in (
+        "VLLM_ASCEND_QSA_A6_GBSA",
+        "VLLM_ASCEND_QSA_A6_GBSA_NATIVE",
+        "VLLM_ASCEND_QSA_A6_GBSA_NATIVE_DECODE",
+        "VLLM_ASCEND_QSA_A6_GBSA_FORCE_PREFILL",
+        "VLLM_ASCEND_QSA_GBSA_TIMING_FILE",
+    ):
+        monkeypatch.delenv(flag, raising=False)
+    namespace = {"torch": torch, "dataclass": dataclass, "os": os, "__name__": __name__}
     _load_source("gbsa.py", namespace)
     _load_source("fia.py", namespace)
     _load_source("attention_dispatch.py", namespace)
@@ -374,3 +383,18 @@ def test_fia_helper_tiles_mask_memory_for_eligible_prefill(implementation):
         torch.empty_like(query),
     )
     assert [c["query"].shape[1] for c in calls] == [2, 2, 1]
+
+
+def test_force_native_prefill_routes_first_chunk_and_keeps_decode_rows(implementation, monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_QSA_A6_GBSA_FORCE_PREFILL", "1")
+    plan = implementation["build_qsa_request_plan"](
+        torch.tensor([0, 4, 7]),
+        torch.tensor([4, 256]),
+        7,
+        torch.tensor([True, False]),
+    )
+    assert not plan.fia_requests
+    assert plan.gbsa_spans == ((0, 7),)
+    prefill, decode = plan.requests
+    assert prefill.is_prefill and prefill.gbsa_query_start == 0
+    assert not decode.is_prefill and decode.gbsa_query_start == 4

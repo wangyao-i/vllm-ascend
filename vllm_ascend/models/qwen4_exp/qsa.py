@@ -50,6 +50,7 @@ from vllm_ascend.utils import vllm_version_is
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+from .gbsa_a6_native import native_decode_enabled, run_native_decode
 from .lightning_indexer import qsa_select_paged_tokens_lightning_v2
 from .selected_decode import selected_decode
 
@@ -604,7 +605,9 @@ class AscendQSAImpl:
         compact_indices = selected_indices[:, :packed_width]
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         if request_plan is None:
-            if envs.VLLM_ASCEND_QSA_GATHER_DECODE:
+            if native_decode_enabled():
+                attention = run_native_decode
+            elif envs.VLLM_ASCEND_QSA_GATHER_DECODE:
                 logger.info_once("QSA attention uses gathered selected-token GQA.")
                 attention = selected_decode
             else:
@@ -793,7 +796,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if self.layer_name.startswith("mtp."):
             return super()._project_qkv_gate(qkv, positions)
         if not self._main_fused_norm_rope_eligible(qkv, positions):
-            raise ValueError("QSA main-attention fused norm+RoPE ABI is not satisfied")
+            logger.info_once(
+                "QSA target uses decomposed norm+RoPE: qkv=%s dtype=%s positions=%s "
+                "rotary=%s interleaved=%s section=%s",
+                tuple(qkv.shape),
+                qkv.dtype,
+                tuple(positions.shape),
+                type(self.rotary_emb).__name__,
+                getattr(self.rotary_emb, "mrope_interleaved", None),
+                getattr(self.rotary_emb, "mrope_section", None),
+            )
+            return super()._project_qkv_gate(qkv, positions)
 
         # Preserve valid scheduler positions while mapping padded profiling rows
         # to a safe cache entry, matching the QSA indexer path above.
