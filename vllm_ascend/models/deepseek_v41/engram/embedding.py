@@ -34,9 +34,11 @@ from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
 from .npu import (
     HostUvaBuffer,
+    SharedHostBuffer,
     SharedUvaBuffer,
     gather_dequantize_engram_int8,
     gather_dequantize_host_uva,
+    host_uva_supported,
     quantize_engram_rows,
 )
 from .parallel import (
@@ -87,6 +89,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             self.dp_size = max(get_engram_dp_size(), 1)
         self._codes_uva: HostUvaBuffer | SharedUvaBuffer | None = None
         self._scales_uva: HostUvaBuffer | SharedUvaBuffer | None = None
+        self._codes_host: SharedHostBuffer | None = None
+        self._scales_host: SharedHostBuffer | None = None
         # The upstream constructor queries CUDA properties; keep its parameter
         # contract with Ascend storage and device allocation.
         nn.Module.__init__(self)
@@ -137,6 +141,48 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             return self.tp_size, get_tensor_model_parallel_rank()
         return self.tp_size * self.dp_size, engram_head_shard_rank()
 
+    def _agree_on_host_uva(self, supported: bool, probe_error: Exception | None) -> bool:
+        """One UVA verdict -- and one failure -- for every rank sharing this table.
+
+        The probe runs per process, so replicas could otherwise split -- one
+        mapping host memory and reading it through the device, the other
+        gathering on the CPU -- and the *same* shared range would be consumed
+        through two different paths. ``auto`` means "use UVA when the group
+        can": a single failure drops the whole group to the host-only lookup.
+        A required-but-unavailable probe fails the whole group instead of just
+        the rank that noticed it, otherwise its peers would continue into the
+        next collective and block there.
+        """
+        group = self._shared_group
+        if group is None:
+            if probe_error is not None:
+                raise probe_error
+            return supported
+        error = None if probe_error is None else f"{type(probe_error).__name__}: {probe_error}"
+        answers = [None] * group.world_size
+        dist.all_gather_object(answers, (supported, error), group=group.cpu_group)
+        if any(answer is None for answer in answers):
+            raise RuntimeError(f"Engram host UVA probe did not reach every rank: {answers}")
+        failures = {rank: answer[1] for rank, answer in enumerate(answers) if answer[1]}
+        if failures:
+            detail = "; ".join(f"rank {rank}: {text}" for rank, text in sorted(failures.items()))
+            raise RuntimeError(f"Engram host UVA probe failed on the sharing group: {detail}")
+        verdicts = [answer[0] for answer in answers]
+        if all(verdicts):
+            return True
+        if supported:
+            logger.warning(
+                "Engram host UVA unavailable on another rank (%s); using the host-only lookup on every rank.",
+                verdicts,
+            )
+        return False
+
+    @staticmethod
+    def _empty_parameter_like(param: nn.Parameter) -> nn.Parameter:
+        # CPU placeholders, exactly like the release path always used: the
+        # offloaded range is gone, so there is nothing to keep on the device.
+        return nn.Parameter(torch.empty(0, dtype=param.dtype, device="cpu"), requires_grad=False)
+
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         codes_shape = (self.part_num_embeddings, self.dim)
         scales_shape = (self.part_num_embeddings, self.dim // self.block_size)
@@ -150,6 +196,46 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 # routing later in that same forward.
                 torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
                 torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
+            )
+        probe_error = None
+        try:
+            supported = host_uva_supported()
+        except RuntimeError as exc:
+            # ``VLLM_ASCEND_ENGRAM_HOST_UVA=1`` fails the probe on this rank.
+            # Enter the group vote anyway: raising here while the peers block in
+            # the collective would hang startup instead of reporting the reason.
+            supported, probe_error = False, exc
+        if not self._agree_on_host_uva(supported, probe_error):
+            # No UB address decoder on this platform: keep the table in plain
+            # host memory. ``lookup`` then gathers on the CPU (``_torch_lookup``)
+            # and copies the decoded rows over, so cpu_offload still works even
+            # though the NPU cannot address host memory directly here.
+            logger.info(
+                "Engram host-only offload (no UVA): %d rows x %d",
+                self.part_num_embeddings,
+                self.dim,
+            )
+            if self._shared_group is not None:
+                # DP replicas hold the same shard, so back it with ONE shared
+                # range instead of a private copy per rank.  Only the group
+                # leader writes it (``load_checkpoint``), the others read it.
+                self._codes_host = SharedHostBuffer(codes_shape, self.storage_dtype, self._shared_group)
+                if quantized:
+                    self._scales_host = SharedHostBuffer(scales_shape, self.scale_dtype, self._shared_group)
+                logger.info(
+                    "Engram host-only offload shared by %d DP ranks: %d rows x %d, %.2f GiB total",
+                    self._shared_group.world_size,
+                    self.part_num_embeddings,
+                    self.dim,
+                    self._codes_host.size / 1024**3,
+                )
+                return (
+                    self._codes_host.tensor,
+                    self._scales_host.tensor if self._scales_host is not None else None,
+                )
+            return (
+                torch.zeros(codes_shape, dtype=self.storage_dtype, device="cpu"),
+                torch.zeros(scales_shape, dtype=self.scale_dtype, device="cpu") if quantized else None,
             )
         if self._shared_group is not None:
             # One physical copy of the mapped range, registered by each
@@ -173,32 +259,52 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
     def close_host_offload(self) -> None:
         """Release the registered host ranges (shutdown / reload path).
 
-        The parameters alias the host range, so a released buffer has to take
-        its alias with it: otherwise a later reader follows a live tensor into
-        unmapped memory.  Each buffer and its own alias are dropped together,
-        and only after that buffer's close succeeded, so a failed unregister
-        stays retryable and a half-finished release never leaves a live
-        parameter pointing at memory the other buffer has already freed.
+        A parameter aliases the host range, so the alias has to go *before* the
+        range is unmapped: closing first leaves a live parameter pointing into
+        memory that is about to be freed, and any later reader would follow it
+        into unmapped pages. The alias is therefore swapped for an empty
+        placeholder first, then that buffer closes, and a failed close restores
+        *only that buffer's* alias so the release stays retryable without
+        resurrecting an already-released range.
+
+        A table that was never offloaded is left alone: clearing it here would
+        silently drop a live device table on any stray call.
         """
         aliases = {
+            "_codes_host": "weight",
+            "_scales_host": "weight_scale_inv",
             "_codes_uva": "weight",
             "_scales_uva": "weight_scale_inv",
         }
-        for name, alias in aliases.items():
-            buffer = getattr(self, name)
-            if buffer is None:
-                continue
-            buffer.close()
-            setattr(self, name, None)
+        owned = [(name, alias) for name, alias in aliases.items() if getattr(self, name) is not None]
+        if not owned:
+            # Only a table that actually lives in host memory is ours to clear:
+            # a device-resident table must survive a stray shutdown() call.
+            if self.weight is not None and self.weight.device.type == "cpu":
+                self._reset_offloaded_parameters()
+            return
+        for name, alias in owned:
             param = getattr(self, alias)
-            setattr(
-                self,
-                alias,
-                nn.Parameter(
-                    torch.empty(0, dtype=param.dtype, device=param.device),
-                    requires_grad=False,
-                ),
-            )
+            if param is not None:
+                setattr(self, alias, self._empty_parameter_like(param))
+            try:
+                getattr(self, name).close()
+            except Exception:
+                # Restore only THIS buffer's alias. An earlier buffer is already
+                # closed, so restoring its alias would point at unmapped memory --
+                # exactly the state this method must never leave behind.
+                if param is not None:
+                    setattr(self, alias, param)
+                raise
+            setattr(self, name, None)
+        self._reset_offloaded_parameters()
+
+    def _reset_offloaded_parameters(self) -> None:
+        """Replace the offloaded parameters with empty CPU placeholders."""
+        for name in ("weight", "weight_scale_inv"):
+            param = getattr(self, name)
+            if param is not None:
+                setattr(self, name, self._empty_parameter_like(param))
 
     def bind_checkpoint(self, model_path, key: str) -> None:
         """Use parameter callbacks while retaining the indexed shard reader.
@@ -405,9 +511,18 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
 
 def _torch_lookup(embed: AscendParallelEngramEmbedding, indices, out) -> None:
-    """CPU reference used by tests and bring-up without a device table."""
+    """CPU gather used by tests and by hosts whose table cannot live on or be
+
+    mapped into the device (A6 without host UVA).  ``indices`` is moved to the
+    CPU first, so every call costs one device-to-host copy: this is the
+    compatibility path, not an equal-performance alternative to the NPU gather.
+    """
     heads = embed.part_n_hash_cols
-    columns = indices[:, embed.head_start : embed.head_start + heads].long()
+    # Host-only tables live on the CPU, so the index must join them there;
+    # an NPU index tensor cannot index a CPU table (index_select raises).
+    # Convert after the copy: the hash ids are int32 on the device, so
+    # ``.cpu().long()`` moves 4 B per element instead of 8 B.
+    columns = indices[:, embed.head_start : embed.head_start + heads].cpu().long()
     owned = (columns >= embed.vocab_start_idx) & (columns < embed.vocab_end_idx)
     local = torch.where(owned, columns - embed.vocab_start_idx, 0).reshape(-1)
     # CPU index_select does not implement all float8 dtypes.

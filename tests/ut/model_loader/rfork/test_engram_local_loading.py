@@ -44,9 +44,11 @@ def embedding_runtime(monkeypatch):
         monkeypatch,
         f"{prefix}.npu",
         HostUvaBuffer=Mock(),
+        SharedHostBuffer=Mock(),
         SharedUvaBuffer=Mock(),
         gather_dequantize_engram_int8=Mock(),
         gather_dequantize_host_uva=Mock(),
+        host_uva_supported=Mock(return_value=False),
         quantize_engram_rows=Mock(side_effect=AssertionError("native checkpoint must not be requantized")),
     )
     _stub(
