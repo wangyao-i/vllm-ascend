@@ -1888,7 +1888,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         prebuilt_meta,
         fused_fwd,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run the A5 arch35 FLA NPU GDN prefill kernel."""
+        """Run FLA ChunkGDN with kernel-side Q/K normalization and V-first state."""
         # Conv1d head-first output is exposed as BSND views by GDN. Recover
         # its contiguous BNSD storage instead of copying all three tensors.
         # A token slice in a mixed batch may break contiguity; retain BSND
@@ -2034,6 +2034,9 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
     def npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs):
         # A -1 marks a route to skip. Taking its absolute value would read expert output row 1.
         return A5DeviceAdaptor.npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs)
+
+    # The external chunk64 operator uses the same BSND/BNSD and V-first state ABI.
+    fla_gdn_prefill = staticmethod(A5DeviceAdaptor.fla_gdn_prefill)
 
     # --- indexer quantisation: fp8 (A5 contract) instead of int8 ---
 

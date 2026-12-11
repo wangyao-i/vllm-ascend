@@ -196,6 +196,10 @@ After completing any of the three installation methods, install the kernel packa
 
     When installing another version of `vllm-ascend`, check the repository's `requirements.txt` for the corresponding `triton-ascend` version.
 
+=== "Ascend 960DT (A6)"
+
+    To use fused ChunkGDN prefill, install a compatible `flash-linear-attention-npu-a6` wheel that provides `fla_npu.ops.ascendc.chunk_gated_delta_rule_fwd`. Eligible Gated DeltaNet prefill batches select this operator automatically.
+
 === "Atlas 300I DUO / Atlas 200I Pro"
 
     FLA NPU is not required for these devices.

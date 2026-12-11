@@ -5,12 +5,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.device.device_op import A5DeviceAdaptor, A6DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.ops.gdn import AscendGatedDeltaNetAttention
 
 
 @pytest.mark.parametrize("kind", ["head_first", "sequence_first", "mixed_slice"])
-def test_a5_prefill_layout_preserves_values_and_output(kind):
+@pytest.mark.parametrize("adaptor", [A5DeviceAdaptor, A6DeviceAdaptor])
+def test_fla_prefill_layout_preserves_values_and_output(kind, adaptor):
     tokens, nk, nv, dim = 7, 2, 4, 16
     qkv = [torch.randn(1, h, tokens, dim).transpose(1, 2) for h in (nk, nk, nv)]
     if kind == "sequence_first":
@@ -24,6 +25,8 @@ def test_a5_prefill_layout_preserves_values_and_output(kind):
     meta = SimpleNamespace(cu_seqlens_host=None, chunk_indices_chunk64_host=None, keep_meta=None)
 
     def fused(q, k, v, g, beta, **kwargs):
+        assert kwargs["use_qk_l2norm_in_kernel"] and kwargs["state_v_first"]
+        assert kwargs["initial_state"] is state
         expected_layout = "BNSD" if kind == "head_first" else "BSND"
         assert kwargs["layout"] == expected_layout
         for actual, original in zip((q, k, v), qkv):
@@ -36,7 +39,7 @@ def test_a5_prefill_layout_preserves_values_and_output(kind):
         torch.testing.assert_close(beta, gate)
         return output, state
 
-    result, final_state = A5DeviceAdaptor.fla_gdn_prefill(*qkv, gate, gate, state, dim**-0.5, meta, fused)
+    result, final_state = adaptor.fla_gdn_prefill(*qkv, gate, gate, state, dim**-0.5, meta, fused)
     assert result is output
     assert final_state is state
 

@@ -258,19 +258,6 @@ def _rearrange_decode_qkv(
     )
 
 
-def _is_a6_without_fused_chunk() -> bool:
-    """Whether the fused aclnn chunk path must be skipped on this device."""
-    try:
-        from vllm_ascend.device.hardware_profile import (
-            HardwareCapability,
-            get_current_hardware_profile,
-        )
-
-        return not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
-    except Exception:
-        return False
-
-
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
@@ -293,10 +280,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if cls._fused_chunk_available is not None:
             return cls._fused_chunk_available
 
-        # A6-ADAPT: the arch35 fused chunk GEMM kernels time out on A6 AIC
-        # (507014), so the fused aclnn path is unusable there. Fall back to the
-        # Triton pipeline, which runs on A6.
-        if _is_a6_without_fused_chunk():
+        # The built-in arch35 chunk GEMM can time out on A6 (507014).
+        # The external FLA chunk operator is dispatched independently.
+        if not get_current_hardware_profile().supports(HardwareCapability.CANN_GDN_PREFILL_PROBE):
             cls._fused_chunk_available = False
             return False
 
@@ -338,8 +324,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     @classmethod
     def _supports_host_metadata_prefill(cls) -> bool:
-        """Whether an available fused prefill path only needs host metadata."""
-        use_fla_gdn_prefill = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+        """Whether to select the host-only builder for this attention group."""
+        profile = get_current_hardware_profile()
+        # This builder also prepares speculative decode graphs. The regular
+        # builder already supplies the host chunk descriptors needed by FLA.
+        if not profile.supports(HardwareCapability.GDN_HOST_METADATA_BUILDER):
+            return False
+        use_fla_gdn_prefill = profile.supports(HardwareCapability.FLA_GDN_PREFILL)
         if use_fla_gdn_prefill and _get_fla_gdn_prefill_op() is not None:
             return True
         return cls._probe_fused_chunk()
