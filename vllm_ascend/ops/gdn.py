@@ -38,6 +38,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend import envs
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -50,6 +51,7 @@ from vllm_ascend.ops.gdn_attn_builder import (
     GDNSpecCausalConv1dMetadata,
 )
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare, supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
@@ -258,19 +260,6 @@ def _rearrange_decode_qkv(
     )
 
 
-def _is_a6_without_fused_chunk() -> bool:
-    """Whether the fused aclnn chunk path must be skipped on this device."""
-    try:
-        from vllm_ascend.device.hardware_profile import (
-            HardwareCapability,
-            get_current_hardware_profile,
-        )
-
-        return not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
-    except Exception:
-        return False
-
-
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
@@ -292,13 +281,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         if cls._fused_chunk_available is not None:
             return cls._fused_chunk_available
-
-        # A6-ADAPT: the arch35 fused chunk GEMM kernels time out on A6 AIC
-        # (507014), so the fused aclnn path is unusable there. Fall back to the
-        # Triton pipeline, which runs on A6.
-        if _is_a6_without_fused_chunk():
-            cls._fused_chunk_available = False
-            return False
 
         if not hasattr(torch_npu, "npu_chunk_gated_delta_rule"):
             cls._fused_chunk_available = False
@@ -439,6 +421,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op)
         3. Output projection
         """
+        core_attn_out = None
         num_tokens = hidden_states.size(0)
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
@@ -454,13 +437,25 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
-                mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
-                z = z.reshape(z.size(0), -1, self.head_v_dim)
                 ba, _ = self.in_proj_ba(hidden_states)
-                b, a = self._split_ba_for_tp(ba)
-
-                b = b.contiguous()
-                a = a.contiguous()
+                local_v_heads = self.num_v_heads // self.tp_size
+                if (
+                    envs.VLLM_ASCEND_FUSE_GDN_PREPARE
+                    and num_tokens > 1
+                    and mixed_qkvz.device.type == "npu"
+                    and mixed_qkvz.dtype == hidden_states.dtype
+                    and not getattr(self, "disable_tp_for_ba_proj", False)
+                    and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
+                ):
+                    mixed_qkv, z, b, a, core_attn_out = fused_gdn_prepare(
+                        mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
+                    )
+                else:
+                    mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+                    z = z.reshape(z.size(0), -1, self.head_v_dim)
+                    b, a = self._split_ba_for_tp(ba)
+                    b = b.contiguous()
+                    a = a.contiguous()
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -480,11 +475,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Note: we should not use torch.empty here like other attention backends,
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        if core_attn_out is None:
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
 
         torch.ops.vllm.qwen_gdn_attention_core(
             mixed_qkv,

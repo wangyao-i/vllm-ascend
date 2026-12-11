@@ -1810,7 +1810,9 @@ def _reshape_kv_cache_v2(
                         * kv_cache_spec.head_size
                         * get_dtype_size(kv_cache_spec.dtype)
                     )
-                    if expected_page_bytes != region.page_size_bytes:
+                    # Each RAW owner has a separate slab slot sized for the largest owner.
+                    fits_raw = owner.role == QSA_RAW and expected_page_bytes <= region.page_size_bytes
+                    if not fits_raw and expected_page_bytes != region.page_size_bytes:
                         raise ValueError(
                             f"{layer_name} Qwen4 hybrid page mismatch: "
                             f"view={expected_page_bytes}, "
