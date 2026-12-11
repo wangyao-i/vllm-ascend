@@ -100,6 +100,7 @@ class HardwareCapability(Enum):
     DYNAMIC_MX_QUANT_SCALE_ALG_ONE = auto()
     # Allow GDN prefill to use the external FLA NPU fused operator.
     FLA_GDN_PREFILL = auto()
+    FLA_GDN_RECURRENT_FUSION = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
@@ -432,6 +433,7 @@ _A6_UNSUPPORTED_CAPABILITIES = frozenset(
     }
 )
 _A6_CAPABILITIES = (_A5_CAPABILITIES - _A6_UNSUPPORTED_CAPABILITIES) | {
+    HardwareCapability.FLA_GDN_RECURRENT_FUSION,
     HardwareCapability.DISABLE_OP_EARLY_START,
     # Requires the Triton backend to use the A6 core counts for AutoBlockify.
     HardwareCapability.SPLIT_QKV_RMSNORM_MROPE,

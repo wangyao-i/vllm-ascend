@@ -1,0 +1,5 @@
+pr: 79
+entries:
+  - category: performance
+    text: A6 Gated DeltaNet decode can fuse Q/K normalization and gate preprocessing when the installed FLA backend supports recurrent fusion.
+    hardware: [A6]
