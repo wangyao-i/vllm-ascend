@@ -1,0 +1,4 @@
+pr: 83
+entries:
+  - category: feature
+    text: Added opt-in device tiling for Qwen3.5 MoE DFlash v1 drafts on A6. Set `enable_a6_qwen_dflash_device_tiling` to `true` in `--additional-config` to enable it.
