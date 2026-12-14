@@ -1698,6 +1698,21 @@ def _disable_expandable_segments() -> None:
         logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
 
 
+def _uses_a6_qwen_dflash_device_tiling(config) -> bool:
+    """Enable device tiling for the A6 Qwen3.5 MoE DFlash v1 draft."""
+    if (getattr(config, "additional_config", None) or {}).get("enable_a6_qwen_dflash_device_tiling") is not True:
+        return False
+    spec = config.speculative_config
+    if spec is None or spec.method != "dflash" or spec.draft_model_config is None:
+        return False
+    target = getattr(spec.target_model_config, "hf_text_config", None)
+    return (
+        get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.A6
+        and getattr(target, "model_type", None) == "qwen3_5_moe_text"
+        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
+    )
+
+
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str) -> bool:
     """Match supported target/draft pairs against the live loader tag."""
     # V2 keeps the target model_config while loading the draft. Match the live
@@ -1721,7 +1736,7 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str) -> b
 
 
 def _validate_flash_attn_backend(backend_key, selector) -> bool:
-    """Select CANN FlashAttn for A5 GLM DFlash2 and GLM/MiniMax DSpark drafts."""
+    """Select CANN FlashAttn for supported local draft layers."""
     # backend_key is (use_mla, use_sparse, use_compress).
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
         HardwareCapability.DEVICE_LENGTH_FLASH_ATTN
@@ -1739,7 +1754,8 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         spec.draft_model_config.architectures or ()
     ):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if not _is_supported_flash_attn_draft(spec, backends.model_tag):
+    a6_qwen_dflash = backends.model_tag == "dflash_head" and _uses_a6_qwen_dflash_device_tiling(config)
+    if not (a6_qwen_dflash or _is_supported_flash_attn_draft(spec, backends.model_tag)):
         return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend

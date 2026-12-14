@@ -240,6 +240,28 @@ def test_flash_attn_is_selected_only_for_a5_dflash2_eager_drafts(select_flash_at
     assert not select(None, selector)
 
 
+def test_a6_qwen_dflash_v1_requires_opt_in_and_draft_tag(select_flash_attn, dflash2_config):
+    from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+
+    select, profile = select_flash_attn
+    profile.device_adaptor_family = DeviceAdaptorFamily.A6
+    config = dflash2_config
+    spec = config.speculative_config
+    spec.target_model_config.hf_text_config.model_type = "qwen3_5_moe_text"
+    spec.draft_model_config.architectures = ["DFlashDraftModel"]
+    spec.enforce_eager = False
+    selector = AttentionSelectorConfig(head_size=256, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+
+    assert not select(config, selector)
+    config.additional_config = {"enable_a6_qwen_dflash_device_tiling": True}
+    assert select(config, selector)
+    assert not select(config, selector, "backbone")
+    assert not select(config, selector._replace(kv_cache_dtype="fp8"))
+    assert not select(config, selector._replace(use_dcp=True))
+    spec.draft_model_config.architectures = ["DFlash2DraftModel"]
+    assert not select(config, selector)
+
+
 @pytest.mark.parametrize("tag", ["backbone", "eagle_head", "dflash2_candidate_selector"])
 def test_flash_attn_requires_live_dflash_loader_tag(monkeypatch, select_flash_attn, dflash2_config, tag):
     from vllm.compilation import backends
@@ -354,6 +376,40 @@ def test_flash_attn_reuses_plans_within_each_draft_step(monkeypatch, window, cau
         assert meta_args["mask_mode"] == mask_mode
         assert meta_args["win_left"] == (2047 if window else -1)
         assert meta_args["win_right"] == win_right
+
+
+def test_a6_dflash_rebuilds_plan_from_current_slots_without_shifting_queries(monkeypatch):
+    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionMetadata, AscendFlashAttentionMetadataBuilder
+
+    query = torch.zeros(12, 8, 256, dtype=torch.bfloat16)
+    impl = make_impl(query, window=2048)
+    builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
+    ops = SimpleNamespace(
+        flash_attn_metadata=Mock(return_value=torch.empty(16, dtype=torch.int32)),
+        flash_attn=Mock(return_value=(query, None)),
+    )
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
+    offsets = torch.tensor([0, 4, 8, 12], dtype=torch.int32)
+    slots = torch.tensor([32, 33, -1, -1, 96, 97, 98, 99, -1, -1, -1, -1])
+    metadata = AscendFlashAttentionMetadata(
+        query_start_loc_gpu=offsets,
+        seq_lens_gpu=torch.tensor([2048, 1024, 0], dtype=torch.int32),
+        slot_mapping=slots,
+        block_tables=torch.zeros(3, 32, dtype=torch.int32),
+        max_query_len=4,
+        causal=True,
+        use_valid_query_lengths=True,
+    )
+    output = torch.empty_like(query)
+    for valid in ([2, 4, 0], [3, 4, 0]):
+        builder.update_draft_decode_metadata(metadata)
+        impl.forward_impl(query, None, None, None, metadata, output)
+        plan_args = ops.flash_attn_metadata.call_args.kwargs
+        torch.testing.assert_close(plan_args["cu_seqlens_q"], offsets)
+        torch.testing.assert_close(plan_args["seqused_q"], torch.tensor(valid, dtype=torch.int32))
+        torch.testing.assert_close(ops.flash_attn.call_args.kwargs["seqused_q"], plan_args["seqused_q"])
+        slots[2] = 34
+    assert ops.flash_attn_metadata.call_count == 2
 
 
 @pytest.mark.parametrize("cpu_mirrors", [False, True])
