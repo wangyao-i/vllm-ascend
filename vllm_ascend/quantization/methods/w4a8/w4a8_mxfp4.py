@@ -44,10 +44,6 @@ from ..registry import register_scheme
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
-# MXFP4 quantizes in a fixed 32-element block. The checkpoint-wide
-# "group_size" is not authoritative for these layers: a checkpoint that mixes
-# HiFloat4 (64) with MXFP layers carries the HiFloat4 value there instead.
-MXFP4_BLOCK_SIZE = 32
 
 
 @register_scheme("W4A8_MXFP", "linear")
@@ -65,7 +61,8 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
     supports_weight_switch = True
 
     def __init__(self):
-        self.group_size = MXFP4_BLOCK_SIZE
+        vllm_config = get_current_vllm_config()
+        self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
 
     @staticmethod
     def get_weight(input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
@@ -173,7 +170,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
-        self.group_size = MXFP4_BLOCK_SIZE
+        self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         ascend_config = get_ascend_config()
         self.dynamic_eplb = False if vllm_config.use_v2_model_runner else ascend_config.eplb_config.dynamic_eplb
         self.use_expert_weight_list = self.dynamic_eplb or (

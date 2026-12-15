@@ -18,14 +18,6 @@ class TestAscendW4A8MXFP4LinearMethod(TestBase):
         mock_vllm.return_value = create_mock_vllm_config()
         self.scheme = AscendW4A8MXFPDynamicLinearMethod()
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
-    def test_init_ignores_checkpoint_group_size(self, mock_vllm):
-        # MXFP4 quantizes with a fixed 32-element block, so a mixed checkpoint
-        # (HiFloat4 main model + MXFP MTP) carrying its 64 in the
-        # checkpoint-wide "group_size" must not change this scheme.
-        mock_vllm.return_value = create_mock_vllm_config(quant_description={"group_size": 64})
-        self.assertEqual(AscendW4A8MXFPDynamicLinearMethod().group_size, 32)
-
     def test_get_weight_various_input_sizes(self):
         for input_size in [64, 128, 256, 512]:
             result = self.scheme.get_weight(input_size, 128, torch.bfloat16)
@@ -161,16 +153,6 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         mock_vllm.return_value = create_mock_vllm_config()
         mock_ascend.return_value = create_mock_ascend_config()
         self.scheme = AscendW4A8MXFPDynamicFusedMoEMethod()
-
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_ascend_config")
-    def test_init_ignores_checkpoint_group_size(self, mock_ascend, mock_vllm):
-        # MXFP4 quantizes with a fixed 32-element block, so a mixed checkpoint
-        # (HiFloat4 main model + MXFP MTP) carrying its 64 in the
-        # checkpoint-wide "group_size" must not change this scheme.
-        mock_vllm.return_value = create_mock_vllm_config(quant_description={"group_size": 64})
-        mock_ascend.return_value = create_mock_ascend_config()
-        self.assertEqual(AscendW4A8MXFPDynamicFusedMoEMethod().group_size, 32)
 
     def test_v2_eplb_uses_expert_weight_list(self):
         vllm_config = create_mock_vllm_config()

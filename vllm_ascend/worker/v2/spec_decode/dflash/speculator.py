@@ -28,6 +28,12 @@ def prepare_dflash_inputs_factory(
     kv_cache_block_size: int,
     block_tables: Any | None = None,
 ) -> Callable[..., None]:
+    """Build the Ascend DFlash input-preparation hook.
+
+    ``kv_cache_block_size`` is retained for factory call-site compatibility
+    and is intentionally unused. DCP ownership uses the per-group physical
+    block size that each prepare call forwards as ``block_size``.
+    """
     # vLLM main (#57169) dropped ``kernel_block_sizes`` from ``BlockTables``
     # and the DFlash caller now forwards ``BlockTables.block_sizes`` (physical
     # KV blocks) as ``block_size``, while ``AscendBlockTables`` keeps the block

@@ -1764,6 +1764,9 @@
 #       For same-checkpoint drafts (`draft_model_config.model ==
 #       model_config.model`), temporarily redirect `get_draft_quant_config` to
 #       the target quant config during `load_dspark_model`, then restore it.
+#       For HiF4 targets, redirect to a copy of that config without the
+#       checkpoint-wide `group_size`, so a draft mixing formats (e.g. MXFP4
+#       experts and HiF4 shared experts) uses each native scheme's block size.
 #       Self-contained drafts (e.g. Qwen3 DSpark speculators) keep their own
 #       quant config.
 #       Mark draft reconstruction for platform validation (PR #20570).
