@@ -1,0 +1,8 @@
+pr: 85
+entries:
+  - category: bugfix
+    text: Fixed mixed HiFloat4 and MXFP4 checkpoints so W4A8_MXFP4 linear and MoE layers always use the fixed 32-element MXFP4 block instead of inheriting the checkpoint-wide HiFloat4 group size of 64.
+    hardware: [A6]
+  - category: bugfix
+    text: Fixed DFlash speculative decoding on hybrid models where the global KV-cache block size is smaller than a group's physical block size, so DCP slot indexing uses the correct per-group block size.
+    hardware: [A6]
