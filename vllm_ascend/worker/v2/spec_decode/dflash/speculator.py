@@ -119,7 +119,11 @@ def prepare_dflash_inputs_factory(
             max_model_len,
             sample_from_anchor,
             num_reqs_override=num_reqs_override,
-            kv_cache_block_size=kv_cache_block_size,
+            # The caller forwards this block table group's physical block size.
+            # A hybrid model can shrink the global cache_config.block_size to
+            # the smallest prefix-cacheable group (hif4: 8), which is not the
+            # physical size of this group's block table.
+            kv_cache_block_size=block_size,
         )
 
     return prepare_with_block_size
