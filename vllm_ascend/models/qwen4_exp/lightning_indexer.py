@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
@@ -264,7 +265,12 @@ def qsa_select_paged_tokens_lightning_v2(
         cmp_ratio=compress_ratio,
     )
     block_topk = token_topk // compress_ratio
-    metadata = lightning_indexer_v2_metadata(
+    metadata_op = lightning_indexer_v2_metadata
+    if os.environ.get("VLLM_ASCEND_QSA_LI_CANN_METADATA") == "1":
+        from cann_ops_transformer.ops.attention.lightning_indexer_v2 import lightning_indexer_metadata
+
+        metadata_op = lightning_indexer_metadata
+    metadata = metadata_op(
         query.shape[1],
         1,
         _HEAD_DIM,

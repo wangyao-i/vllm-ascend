@@ -142,6 +142,14 @@ class MooncakeBaseConnectorWorker:
         self.dcp_size = get_decode_context_model_parallel_world_size()
         self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
 
+        extra_config = self.kv_transfer_config.kv_connector_extra_config
+        self.qsa_equal_tp_nhd = extra_config.get("qsa_equal_tp_nhd") is True
+        if self.qsa_equal_tp_nhd and (
+            getattr(vllm_config.model_config.hf_config, "model_type", None) != "qwen4_exp"
+            or (self.tp_size, self.pp_size, self.pcp_size, self.dcp_size) != (1, 1, 1, 1)
+            or any(extra_config.get(side, {}).get("tp_size") != 1 for side in ("prefill", "decode"))
+        ):
+            raise ValueError("QSA NHD whole-block transfer requires symmetric Qwen4Exp TP1/PP1/PCP1/DCP1.")
         self.max_device_id = self.tp_size * self.dp_size * self.pcp_size * self.pp_size
         self.side_channel_host = get_ip()
         # Use the serving index, which survives dense-engine DP rank reset.
@@ -259,8 +267,10 @@ class MooncakeBaseConnectorWorker:
         )
 
     @staticmethod
-    def _get_transfer_block_shape(spec: KVCacheSpec, cache: torch.Tensor) -> tuple[int, ...]:
-        """Describe single-head NHD as byte-equivalent HND without changing the cache."""
+    def _get_transfer_block_shape(
+        spec: KVCacheSpec, cache: torch.Tensor, *, qsa_equal_tp_nhd: bool = False
+    ) -> tuple[int, ...]:
+        """Describe contiguous blocks using the transfer planner’s head/length metadata."""
         shape = tuple(cache.shape[1:])
         if (
             not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
@@ -278,11 +288,13 @@ class MooncakeBaseConnectorWorker:
             return shape  # HND
         if shape[1] != heads:
             raise ValueError(f"MooncakeConnector KV block shape {shape} does not match the spec's {heads} KV heads.")
-        if heads != 1:
+        if heads != 1 and not qsa_equal_tp_nhd:
             raise ValueError("MooncakeConnector NHD requires exactly one KV head per TP rank.")
         if not cache[0].is_contiguous():
-            raise ValueError("MooncakeConnector single-head NHD requires contiguous bytes within each KV block.")
-        return (1, shape[0], shape[2])  # [tokens, 1, dim] has the same bytes as [1, tokens, dim].
+            raise ValueError("MooncakeConnector NHD requires contiguous bytes within each KV block.")
+        # Symmetric TP1 copies all head bytes with zero inner offset on both ends.
+        # NHD stays physically interleaved; this tuple is only planner metadata.
+        return (heads, shape[0], shape[2])
 
     def register_kv_caches(
         self,
@@ -365,7 +377,9 @@ class MooncakeBaseConnectorWorker:
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(spec, cache)
+                        block_shape = self._get_transfer_block_shape(
+                            spec, cache, qsa_equal_tp_nhd=self.qsa_equal_tp_nhd
+                        )
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request dispatch for Qwen4Exp: bounded FIA prefill and GBSA fallback."""
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -18,6 +19,7 @@ class QSARequest:
     query_end: int
     kv_length: int
     is_prefill: bool
+    force_native_prefill: bool = False
 
     @property
     def use_paged_kv(self) -> bool:
@@ -31,7 +33,7 @@ class QSARequest:
     @property
     def fia_query_end(self) -> int:
         """Keep a chunk crossing 24K on FIA; switch subsequent chunks."""
-        if not self.is_prefill:
+        if not self.is_prefill or self.force_native_prefill:
             return self.query_start
         query_length = self.query_end - self.query_start
         # Scheduler seq_lens already includes the current query chunk.
@@ -78,6 +80,7 @@ def build_qsa_request_plan(
     """Classify mixed-batch rows once for reuse by every QSA layer."""
     if any(t.device.type != "cpu" for t in (query_start_loc_cpu, seq_lens_cpu, is_prefilling_cpu)):
         raise ValueError("QSA dispatch requires scheduler CPU metadata")
+    force_native_prefill = os.environ.get("VLLM_ASCEND_QSA_A6_GBSA_FORCE_PREFILL") == "1"
     starts = query_start_loc_cpu.tolist()
     lengths = seq_lens_cpu.tolist()
     phases = is_prefilling_cpu.tolist()
@@ -89,7 +92,14 @@ def build_qsa_request_plan(
         end = min(max(end, start), num_actual_tokens)
         if end > start:
             requests.append(
-                QSARequest(request_index, start, end, int(lengths[request_index]), bool(phases[request_index]))
+                QSARequest(
+                    request_index,
+                    start,
+                    end,
+                    int(lengths[request_index]),
+                    bool(phases[request_index]),
+                    force_native_prefill,
+                )
             )
     requests_tuple = tuple(requests)
     fia_requests = tuple(request for request in requests_tuple if request.use_fia)
@@ -167,9 +177,78 @@ def dispatch_qsa_attention(
     # Every Decode row and each Prefill chunk starting at/above the logical-KV
     # limit uses GBSA. Coalesce consecutive rows without gathering/copying K/V or
     # changing the original request IDs used to address block tables and lengths.
+    gbsa_attention = qsa_gbsa_attention
+    if request_plan.gbsa_spans and os.environ.get("VLLM_ASCEND_QSA_A6_GBSA") == "1":
+        from vllm.logger import logger
+
+        from vllm_ascend.ops.triton.qwen4_exp.gbsa_a6 import qsa_a6_gbsa
+
+        logger.info_once("QSA Prefill uses the A6 Triton GBSA backend for GBSA spans.")
+        gbsa_attention = qsa_a6_gbsa
+    native_prefill = (
+        os.environ.get("VLLM_ASCEND_QSA_A6_GBSA_NATIVE") == "1"
+        or os.environ.get("VLLM_ASCEND_QSA_A6_GBSA_FORCE_PREFILL") == "1"
+    )
+    native_decode = os.environ.get("VLLM_ASCEND_QSA_A6_GBSA_NATIVE_DECODE") == "1"
+    if native_prefill or native_decode:
+        from vllm.logger import logger
+
+        from vllm_ascend import envs
+
+        from .gbsa_a6_native import eligible, run_native, run_native_decode, timed_gbsa
+        from .selected_decode import selected_decode
+
+        for request in request_plan.requests:
+            start, end = request.gbsa_query_start, request.query_end
+            if start >= end:
+                continue
+            rows = slice(start, end)
+            table = block_table[request.request_index]
+            native_args = (query[rows], key_cache, value_cache, compact_indices[rows], table, output[rows])
+            if native_prefill and request.is_prefill and eligible(*native_args):
+                if request.force_native_prefill:
+                    logger.info_once("QSA Prefill uses forced Ascend C GBSA from the first chunk.")
+                timed_gbsa(
+                    "ascendc",
+                    end - start,
+                    request.kv_length,
+                    run_native,
+                    *native_args[:-1],
+                    request.kv_length,
+                    native_args[-1],
+                )
+                continue
+            if request.is_prefill and request.force_native_prefill:
+                layout = tuple((tuple(t.shape), t.stride(), str(t.dtype)) for t in native_args)
+                raise ValueError(f"Forced Ascend C GBSA Prefill received unsupported layout {layout}")
+            if native_prefill and request.is_prefill:
+                logger.warning_once(
+                    "Ascend C A6 GBSA skipped for Prefill tensor layout %s",
+                    tuple((tuple(t.shape), t.stride(), str(t.dtype)) for t in native_args),
+                )
+            fallback = (
+                query[rows],
+                key_cache,
+                value_cache,
+                compact_indices[rows],
+                block_table,
+                token_to_req[rows],
+                logical_positions[rows],
+                seq_lens,
+                output[rows],
+            )
+            if native_decode and not request.is_prefill:
+                run_native_decode(*fallback)
+            elif not request.is_prefill and envs.VLLM_ASCEND_QSA_GATHER_DECODE:
+                logger.info_once("QSA mixed-batch decode uses gathered selected-token GQA.")
+                selected_decode(*fallback)
+            else:
+                timed_gbsa("fallback", end - start, request.kv_length, gbsa_attention, *fallback)
+        return output
+
     for start, end in request_plan.gbsa_spans:
         rows = slice(start, end)
-        qsa_gbsa_attention(
+        args = (
             query[rows],
             key_cache,
             value_cache,
@@ -180,4 +259,16 @@ def dispatch_qsa_attention(
             seq_lens,
             output[rows],
         )
+        if os.environ.get("VLLM_ASCEND_QSA_GBSA_TIMING_FILE"):
+            from .gbsa_a6_native import timed_gbsa
+
+            timed_gbsa(
+                "triton" if gbsa_attention is not qsa_gbsa_attention else "default",
+                end - start,
+                None,
+                gbsa_attention,
+                *args,
+            )
+        else:
+            gbsa_attention(*args)
     return output

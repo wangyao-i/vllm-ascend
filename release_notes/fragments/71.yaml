@@ -1,0 +1,4 @@
+pr: 71
+entries:
+  - category: feature
+    text: Added experimental MXFP8 PLE loading and an opt-in gathered QSA decode path for single-device Qwen3.8-Flash-Next on A6. Full-model generation accuracy is under investigation.

@@ -347,8 +347,10 @@ def patch_upstream_ple_short_conv() -> None:
     upstream_ple_layer.ple_conv = _ple_conv_ascend
 
     from .ple_embedding import AscendPLEHostEmbedding
+    from .ple_mxfp8 import AscendPLEDeviceEmbedding, MXFP8EmbeddingMethod, has_mxfp8_shards, load_mxfp8_shards
 
     upstream_ple_layer.Qwen4ExpPLEPinnedHostEmbedding = AscendPLEHostEmbedding
+    upstream_ple_layer.Qwen4ExpPLEDeviceEmbedding = AscendPLEDeviceEmbedding
 
     original_attr = "_ascend_original_short_conv"
     if not hasattr(Qwen4ExpPLELayer, original_attr):
@@ -378,6 +380,10 @@ def patch_upstream_ple_short_conv() -> None:
                     for key, value in descriptions.items()
                     if key.startswith(shard_prefix) and key.endswith(".quant_type")
                 }
+                if has_mxfp8_shards(descriptions, prefix):
+                    if markers and markers != {"W8A8_MXFP8"}:
+                        raise ValueError(f"Conflicting PLE quantization markers for {prefix}: {markers}")
+                    return MXFP8EmbeddingMethod()
                 if markers:
                     if markers != {PLE_INT8_QUANT_TYPE} or embedding_dtype == "float8_e4m3fn":
                         raise ValueError(f"Unsupported PLE quantization markers for {prefix}: {markers}")
@@ -397,6 +403,8 @@ def patch_upstream_ple_short_conv() -> None:
         setattr(Qwen4ExpNGramEmbedding, scale_attr, original_load_weights)
 
         def load_weights(self: Qwen4ExpNGramEmbedding, weights):
+            if isinstance(self.ngram_embedding.embedding_method, MXFP8EmbeddingMethod):
+                return load_mxfp8_shards(self, weights, original_load_weights)
             return load_ple_int8_scales(self, weights, original_load_weights)
 
         Qwen4ExpNGramEmbedding.load_weights = load_weights

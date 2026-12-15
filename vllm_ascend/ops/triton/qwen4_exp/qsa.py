@@ -72,8 +72,10 @@ def _store_qsa_rows_kernel(
     rows_ptr,
     stride_cache_block,
     stride_cache_token,
+    stride_cache_head,
     stride_cache_dim,
     stride_rows_row,
+    stride_rows_head,
     stride_rows_dim,
     num_rows,
     num_blocks,
@@ -83,6 +85,9 @@ def _store_qsa_rows_kernel(
 ) -> None:
     row = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
+    head = tl.program_id(1)
+    cache_ptr += head * stride_cache_head
+    rows_ptr += head * stride_rows_head
     slot = tl.load(slots_ptr + row)
     cache_capacity = num_blocks * PAGE_SIZE
     valid = (row < num_rows) & (slot >= 0) & (slot < cache_capacity)
@@ -296,16 +301,12 @@ def qsa_store_cache_rows(
     """Store fixed-width rows in a strided QSA cache."""
     if cache.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA NPU cache stores require Triton")
-    if cache.ndim != 4 or cache.shape[2] != 1:
-        raise ValueError("QSA cache must be [pages, page_size, 1, width]")
-    if not all(cache.shape):
-        raise ValueError("QSA cache dimensions must be nonzero")
-    if rows.ndim == 3:
-        if rows.shape[1] != 1:
-            raise ValueError("QSA cache rows must have one head")
-        rows = rows[:, 0]
-    if rows.ndim != 2 or rows.shape[1] != cache.shape[3]:
-        raise ValueError("QSA cache rows have an incompatible width")
+    if cache.ndim != 4 or not all(cache.shape):
+        raise ValueError("QSA cache must be [pages, page_size, heads, width] with nonzero dimensions")
+    if rows.ndim == 2:
+        rows = rows.unsqueeze(1)
+    if rows.ndim != 3 or rows.shape[1:] != cache.shape[2:]:
+        raise ValueError("QSA KV projection must match the cache head dimensions")
 
     slot_mapping = slot_mapping.reshape(-1)
     num_updates = min(slot_mapping.shape[0], rows.shape[0])
@@ -313,15 +314,17 @@ def qsa_store_cache_rows(
     rows = rows[:num_updates]
     if not num_updates:
         return
-    _store_qsa_rows_kernel[(num_updates,)](
+    _store_qsa_rows_kernel[(num_updates, cache.shape[2])](
         cache,
         slot_mapping,
         rows,
         cache.stride(0),
         cache.stride(1),
+        cache.stride(2),
         cache.stride(3),
         rows.stride(0),
         rows.stride(1),
+        rows.stride(2),
         num_updates,
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],

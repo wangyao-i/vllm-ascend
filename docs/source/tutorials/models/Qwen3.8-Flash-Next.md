@@ -2255,3 +2255,16 @@ Initialization drains the old copy stream once before enabling the exemption.
 ## 10 FAQ
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Experimental single-device A6 configuration
+
+For ModelSlim checkpoints with E4M3 PLE weights and per-32 E8M0 scales,
+set `--engram-config '{"cpu_offload":false}'` to keep the packed embedding on the device.
+For CANN installations missing the GenericBlockSparseAttention binary,
+set `VLLM_ASCEND_QSA_GATHER_DECODE=1` before startup to use paged gathers
+and grouped-query matmuls after LightningIndexerV2. The default value is
+`0`, which selects GBSA. Label decode profiles collected with the gather path
+when reporting operator timings.
+
+The experimental full-weight single-device run produced incorrect text on
+simple arithmetic prompts. Full-model accuracy is still under investigation.
