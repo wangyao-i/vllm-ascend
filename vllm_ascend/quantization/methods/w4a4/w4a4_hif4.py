@@ -34,7 +34,7 @@ from vllm_ascend.quantization.utils import (
     hif4_dynamic_quant,
     hif4_swiglu_quant,
 )
-from vllm_ascend.utils import dispose_tensor
+from vllm_ascend.utils import AscendDeviceType, dispose_tensor, get_ascend_device_type
 
 from ..base import (
     AscendLinearScheme,
@@ -46,6 +46,7 @@ from ..registry import register_scheme
 # Shared attribute names used by veRL to discover reload state on model layers.
 HIFP4_ORIGINAL_SHAPES_ATTR = "_hifp4_original_shapes"
 HIFP4_TRANSFORMED_ATTR = "_hifp4_transformed"
+HIFP4_MOE_KPACKED_ATTR = "_hifp4_moe_kpacked_transpose"
 
 
 # Activation quantization goes through the delivered ``cann_ops_nn`` op -- see
@@ -383,6 +384,11 @@ class AscendW4A4HiF4DynamicFusedMoEMethod(AscendMoEScheme):
     def process_weights_after_loading(self, layer):
         """Transform MoE weights for the NPU HiFloat4 grouped-matmul path.
 
+        A6 keeps weight and scale as transposed views of the original K-packed
+        checkpoint. Its scale encoding cannot be converted by copying bytes
+        into the legacy N-packed layout below.
+
+        Legacy layout:
         - w13_weight: (E, 2I, H/2) -> (E, H, I) via _repack_hif4_moe_weight
         - w13_weight_scale: (E, 2I, H/64) -> (E, H/64, 2I, 1)
         (same for w2). The kernel reads the weight as (E, K, N/2) with one
@@ -413,10 +419,22 @@ class AscendW4A4HiF4DynamicFusedMoEMethod(AscendMoEScheme):
                     "w2_weight_scale": tuple(layer.w2_weight_scale.shape),
                 },
             )
-        layer.w13_weight.data = _repack_hif4_moe_weight(layer.w13_weight.data)
-        layer.w2_weight.data = _repack_hif4_moe_weight(layer.w2_weight.data)
-        layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2).unsqueeze(-1).contiguous()
-        layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2).unsqueeze(-1).contiguous()
+        if get_ascend_device_type() == AscendDeviceType.A6:
+            # HiFloat4_SCALE is direction-dependent packed storage. A plain
+            # transpose+contiguous does not convert its encoding to axis=-2.
+            # Preserve the checkpoint's K-packed data and both transposed
+            # views: GMM then reads the matching axis=-1 scale encoding.
+            layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
+            layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
+            layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2).unsqueeze(-1)
+            layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2).unsqueeze(-1)
+            setattr(layer, HIFP4_MOE_KPACKED_ATTR, True)
+        else:
+            layer.w13_weight.data = _repack_hif4_moe_weight(layer.w13_weight.data)
+            layer.w2_weight.data = _repack_hif4_moe_weight(layer.w2_weight.data)
+            layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2).unsqueeze(-1).contiguous()
+            layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2).unsqueeze(-1).contiguous()
+            setattr(layer, HIFP4_MOE_KPACKED_ATTR, False)
         setattr(layer, HIFP4_TRANSFORMED_ATTR, True)
 
     def restore_weights_for_rl_loading(self, layer):
@@ -424,8 +442,12 @@ class AscendW4A4HiF4DynamicFusedMoEMethod(AscendMoEScheme):
         restored = {}
         if not getattr(layer, HIFP4_TRANSFORMED_ATTR, False):
             return
-        restored["w13_weight"] = _restore_hif4_moe_weight(layer.w13_weight.data)
-        restored["w2_weight"] = _restore_hif4_moe_weight(layer.w2_weight.data)
+        if getattr(layer, HIFP4_MOE_KPACKED_ATTR, False):
+            restored["w13_weight"] = layer.w13_weight.data.transpose(1, 2)
+            restored["w2_weight"] = layer.w2_weight.data.transpose(1, 2)
+        else:
+            restored["w13_weight"] = _restore_hif4_moe_weight(layer.w13_weight.data)
+            restored["w2_weight"] = _restore_hif4_moe_weight(layer.w2_weight.data)
         restored["w13_weight_scale"] = layer.w13_weight_scale.data.squeeze(-1).transpose(1, 2).contiguous()
         restored["w2_weight_scale"] = layer.w2_weight_scale.data.squeeze(-1).transpose(1, 2).contiguous()
         for name, shape in getattr(layer, HIFP4_ORIGINAL_SHAPES_ATTR).items():
