@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
-"""Device-length CANN FlashAttn for A5 V2 drafts."""
+"""Device-length CANN FlashAttn for V2 drafts."""
 
 from dataclasses import dataclass, field, replace
 
 import torch
 import torch.nn.functional as F
+from vllm.config import VllmConfig
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -23,10 +25,29 @@ class AscendFlashAttentionMetadata(AscendMetadata):
     # Share plans only within an attention group and draft step.
     flash_attn_plans: dict = field(default_factory=dict)
     flash_attn_lengths: tuple[torch.Tensor, torch.Tensor] | None = None
+    use_valid_query_lengths: bool = False
 
 
 class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
     metadata_cls = AscendFlashAttentionMetadata
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        from vllm_ascend.platform import _uses_a6_qwen_dflash_device_tiling
+
+        self.supports_draft_decode_metadata_update = _uses_a6_qwen_dflash_device_tiling(vllm_config)
+
+    def update_draft_decode_metadata(self, metadata: AscendFlashAttentionMetadata) -> None:
+        # The captured forward computes a plan from the live device buffers.
+        # Drop Python-side caches so a capture cannot reuse a warmup plan.
+        metadata.flash_attn_lengths = None
+        metadata.flash_attn_plans.clear()
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         """Build from exact device lengths; CPU mirrors may be stale after rejection."""
@@ -49,6 +70,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             attn_state=common_attn_metadata.attn_state,
             model_runner_type=self.model_config.runner_type,
             flash_attn_mask=self.attn_mask_builder.get_splitfuse_attn_mask(),
+            use_valid_query_lengths=self.supports_draft_decode_metadata_update,
         )
 
 
@@ -135,6 +157,11 @@ class AscendFlashAttentionImpl(AscendAttentionBackendImpl):
                 layout_kv=layout_kv,
                 layout_out="TND",
             )
+            if metadata.use_valid_query_lengths:
+                # Keep physical TND offsets while excluding clipped query tails.
+                valid_slots = metadata.slot_mapping[: query.shape[0]] >= 0
+                valid_prefix = F.pad(valid_slots.cumsum(0, dtype=torch.int32), (1, 0))
+                attrs["seqused_q"] = valid_prefix.index_select(0, attrs["cu_seqlens_q"].long()).diff()
             cached = flash_attn_metadata(self.num_heads, self.num_kv_heads, query.shape[-1], **attrs), attrs
             metadata.flash_attn_plans[plan_key] = cached
         plan, attrs = cached
