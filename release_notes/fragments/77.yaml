@@ -1,0 +1,15 @@
+pr: 77
+entries:
+  - category: feature
+    text: >-
+      Added a host-only Engram offload for hosts that cannot map host memory into
+      the NPU address space (A6 without a UB address decoder), where the table is
+      kept in ordinary host memory, shared by every rank of a DP group, and read
+      with a host-side gather instead of the NPU kernel.
+    model: deepseek-v4.1
+    hardware: [A6]
+  - category: config
+    text: >-
+      Added VLLM_ASCEND_ENGRAM_HOST_UVA (auto by default, plus require and
+      host-only) to control whether the Engram host mapping is probed, required or
+      skipped.

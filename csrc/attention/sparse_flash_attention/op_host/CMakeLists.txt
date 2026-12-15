@@ -7,6 +7,17 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# Ascend960DT builds the in-tree arch35 implementation. Ascend960PR uses the SDK.
+if("ascend960dt" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend960pr" IN_LIST ASCEND_COMPUTE_UNIT)
+    list(LENGTH ASCEND_COMPUTE_UNIT sfa_unit_count)
+    if(sfa_unit_count GREATER 1)
+        message(FATAL_ERROR "Build Ascend960 targets in separate custom-OPP packages.")
+    endif()
+    if("ascend960pr" IN_LIST ASCEND_COMPUTE_UNIT)
+        return()
+    endif()
+endif()
+
 add_op_to_compiled_list()
 
 if (BUILD_OPEN_PROJECT)

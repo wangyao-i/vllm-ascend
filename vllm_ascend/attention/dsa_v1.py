@@ -1709,8 +1709,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     cmp_ratio=1,
                     ori_mask_mode=0 if dspark_swa_indices is not None else 4,
                     cmp_mask_mode=3,
-                    ori_win_left=ori_win_left,
-                    ori_win_right=ori_win_right,
+                    # A6 契约：ori_mask_mode != 4 时 ori_win_left/right 必须为 -1
+                    # （窗口已由 dspark_swa_indices 表达），否则 aclnnSparseFlashMla 报 EZ0027。
+                    ori_win_left=(-1 if dspark_swa_indices is not None else ori_win_left),
+                    ori_win_right=(-1 if dspark_swa_indices is not None else ori_win_right),
                     layout_q="TND",
                     layout_kv=_dsa_layout_kv(self.vllm_config),
                     has_ori_kv=True,
@@ -1873,8 +1875,9 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 cmp_ratio=cmp_ratio,
                 ori_mask_mode=0 if dspark_swa else 4,
                 cmp_mask_mode=3,  # 3:causal
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
+                # A6 契约：ori_mask_mode != 4 时窗口参数必须为 -1（此路径用 dspark_swa indices）。
+                ori_win_left=(-1 if dspark_swa else ori_win_left),
+                ori_win_right=(-1 if dspark_swa else ori_win_right),
                 layout_q="TND",
                 layout_kv=_dsa_layout_kv(self.vllm_config),
                 has_ori_kv=True,
@@ -2234,7 +2237,17 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             )
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer[: qli_metadata.numel()] = qli_metadata
+        # The delivered metadata publishes 2048 int32 while the in-tree one
+        # returns 1024; copy whatever arrived and refuse to truncate, matching
+        # the SAS sibling above. The buffer is a graph-visible address, so it is
+        # never rebound -- only its prefix is refreshed.
+        metadata_size = qli_metadata.numel()
+        if metadata_size > self.qli_metadata_buffer.numel():
+            raise ValueError(
+                f"QLI metadata exceeds persistent buffer capacity: size={metadata_size}, "
+                f"capacity={self.qli_metadata_buffer.numel()}"
+            )
+        self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
         if use_specialized_metadata:
             metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer
@@ -2454,17 +2467,64 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         pass
 
     def _wo_a_bmm(self, o_proj_input: torch.Tensor) -> torch.Tensor:
+        """按 aclnnTransposeQuantBatchMatMul 规格做分组投影（x1/x2 必须三维）。"""
+        w = self.wo_a.weight
+        if self.support_fp8_attention and _has_weight_scale(self.wo_a) and w.dim() == 2:
+            if o_proj_input.dim() == 2:
+                t, d = o_proj_input.shape
+                k = w.shape[0]
+                g = d // k
+                if g * k == d:
+                    return self._wo_a_bmm_3d(o_proj_input.view(t, g, k)).reshape(t, -1)
+            else:
+                return self._wo_a_bmm_3d(o_proj_input)
+        if o_proj_input.dim() == 2:
+            t, d = o_proj_input.shape
+            g = getattr(self, "n_local_groups", 1) or 1
+            return self._wo_a_bmm_3d(o_proj_input.view(t, g, d // g)).reshape(t, d)
+        return self._wo_a_bmm_3d(o_proj_input)
+
+    @staticmethod
+    def _woa_cpu_u8(t_: torch.Tensor) -> torch.Tensor:
+        """NZ 内部格式不能直接 cpu()，先 npu_format_cast 到 ND。返回 CPU uint8。"""
+        try:
+            return torch_npu.npu_format_cast(t_.detach(), 2).cpu().view(torch.uint8)
+        except Exception:
+            return t_.detach().cpu().view(torch.uint8)
+
+    def _woa_lut(self, k: int, g: int):
+        """一次性把 (K, N) / (K/64, N, 2) 重排成 (g, K, N/g) / (g, K/64, N/g, 2)。"""
+        cache = getattr(self, "_woa_lut_cache", None)
+        if cache is not None:
+            return cache
+        w = self.wo_a.weight
+        ws = self.wo_a.weight_scale
+        ng = w.shape[1] // g
+        dev = w.device
+
+        w_u8 = self._woa_cpu_u8(w)
+        w2 = w_u8.view(k, g, ng).permute(1, 0, 2).contiguous().to(dev).view(torch.float8_e4m3fn)
+        ws2 = self._woa_cpu_u8(ws).reshape(k // 64, g, ng, 2).permute(1, 0, 2, 3).contiguous().to(dev)
+        cache = (w2, ws2.view(torch.float8_e8m0fnu))
+        self._woa_lut_cache = cache
+        return cache
+
+    def _wo_a_bmm_3d(self, o_proj_input: torch.Tensor) -> torch.Tensor:
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
-        if self.support_fp8_attention and _has_weight_scale(self.wo_a):
+        if self.support_fp8_attention and _has_weight_scale(self.wo_a) and self.wo_a.weight.dim() == 2:
+            t, g, k = o_proj_input.shape
+            w, ws = self._woa_lut(k, g)
             o_proj_input, act_scale = torch_npu.npu_dynamic_mx_quant(o_proj_input, dst_type=torch.float8_e4m3fn)
+            if act_scale.dtype != torch.float8_e8m0fnu:
+                act_scale = act_scale.view(torch.float8_e8m0fnu)
             return torch_npu.npu_transpose_quant_batchmatmul(
                 o_proj_input,
-                self.wo_a.weight,
+                w,
                 dtype=torch.bfloat16,
                 bias=None,
                 group_sizes=(0, 0, 32),
-                x1_scale=act_scale.view(torch.float8_e8m0fnu),
-                x2_scale=self.wo_a.weight_scale.view(torch.float8_e8m0fnu),
+                x1_scale=act_scale,
+                x2_scale=ws,
                 perm_x1=(1, 0, 2),
                 perm_x2=(0, 1, 2),
                 perm_y=(1, 0, 2),

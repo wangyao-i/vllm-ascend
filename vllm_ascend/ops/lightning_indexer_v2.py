@@ -28,7 +28,10 @@ def lightning_indexer_v2_metadata(
     mask_mode: int | None = 0,
     cmp_ratio: int | None = 1,
 ) -> torch.Tensor:
-    """Return 2048 INT32 scheduling entries on the metadata inputs' NPU.
+    """Return align_up(8 * HwCoreNum, 1024) INT32 scheduling entries on the metadata inputs' NPU.
+
+    Ascend960DT exposes cube_core_num=vector_core_num=64, so the length is 1024;
+    the 2048 form belongs to the 80+80-core A5 layout and is rejected by aclnn.
 
     At least one NPU length tensor is required for device dispatch. TND query
     boundaries include the initial zero. Length tensors must be INT32.

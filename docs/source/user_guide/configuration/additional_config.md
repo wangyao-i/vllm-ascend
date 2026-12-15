@@ -78,6 +78,25 @@ The following table lists additional configuration options available in vLLM Asc
 
 The details of each configuration option are as follows:
 
+**Operator early start**
+
+Set `enable_op_early_start` in `--additional-config` to control operator early start
+after each inference worker binds its NPU device:
+
+```bash
+# Enable operator early start.
+vllm serve MODEL --additional-config '{"enable_op_early_start": true}'
+# Disable operator early start.
+vllm serve MODEL --additional-config '{"enable_op_early_start": false}'
+```
+
+The value is `bool | null` and defaults to `null`. An explicit boolean overrides
+the hardware policy, calling `torch.npu.set_op_early_start(1)` or
+`torch.npu.set_op_early_start(0)`. When omitted or `null`, A6 keeps early start
+disabled; other hardware retains the runtime default without calling this API.
+This is a startup setting, not a hot-reload option. Merge this key into an existing
+additional-config JSON object when configuring other options.
+
 <span id="runtime_guard"></span>**runtime_guard**
 
 Runtime Guard provides online anomaly detection, structured incident reports, and optional native KV cache dump. See the [Runtime Guard feature guide](../feature_guide/runtime_guard.md) for usage and the [runtime_config reference](./runtime_config.md) for JSON fields.

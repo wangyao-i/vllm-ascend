@@ -8,6 +8,17 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+# Ascend960DT builds the in-tree arch35 implementation. Ascend960PR uses the SDK.
+if("ascend960dt" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend960pr" IN_LIST ASCEND_COMPUTE_UNIT)
+    list(LENGTH ASCEND_COMPUTE_UNIT sfa_unit_count)
+    if(sfa_unit_count GREATER 1)
+        message(FATAL_ERROR "Build Ascend960 targets in separate custom-OPP packages.")
+    endif()
+    if("ascend960pr" IN_LIST ASCEND_COMPUTE_UNIT)
+        return()
+    endif()
+endif()
+
 file(GLOB CURRENT_DIRS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*)
 if(NOT ENABLE_TEST AND NOT BENCHMARK)
     list(REMOVE_ITEM CURRENT_DIRS tests)

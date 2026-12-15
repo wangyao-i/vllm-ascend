@@ -428,6 +428,7 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "enable_op_early_start": null,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -454,6 +455,7 @@ class AscendConfig:
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
+            "enable_indexer_cache_hif4": false,
             "ascend_compilation_config": {
                 "enable_npugraph_ex": true,
                 "enable_static_kernel": false,
@@ -570,6 +572,9 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # None preserves the hardware policy: disabled on A6, runtime default elsewhere.
+    # Explicit booleans override that policy after each worker binds its device.
+    enable_op_early_start: bool | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -651,6 +656,10 @@ class AscendConfig:
     enable_sparse_sfa_c8: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
+    #: Store the DeepSeek-V4 indexer K cache as packed HiFloat4 with float32
+    #: block scales (quant_lightning_indexer mode 6). Independent of
+    #: ``indexer_kv_dtype``, whose literal cannot express HiFloat4.
+    enable_indexer_cache_hif4: bool = False
     pd_tp_ratio: int = 1
     pd_head_ratio: int = 1
     num_head_replica: int = 1

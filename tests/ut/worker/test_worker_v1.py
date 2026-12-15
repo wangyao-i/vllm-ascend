@@ -69,6 +69,30 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
 
 
 class TestNPUWorker(TestBase):
+    def test_configure_op_early_start(self):
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = NPUWorker.__new__(NPUWorker)
+        for device_type in (AscendDeviceType.A6, AscendDeviceType.A5):
+            for enabled in (None, True, False):
+                with self.subTest(device_type=device_type, enabled=enabled):
+                    with (
+                        patch(
+                            "vllm_ascend.worker.worker.get_ascend_config",
+                            return_value=SimpleNamespace(enable_op_early_start=enabled),
+                        ),
+                        patch(
+                            "vllm_ascend.worker.worker.get_current_hardware_profile",
+                            return_value=get_hardware_profile(device_type),
+                        ),
+                        patch("vllm_ascend.worker.worker.torch.npu.set_op_early_start", create=True) as set_early_start,
+                    ):
+                        worker._configure_op_early_start()
+                    if enabled is None and device_type == AscendDeviceType.A5:
+                        set_early_start.assert_not_called()
+                    else:
+                        set_early_start.assert_called_once_with(int(enabled) if enabled is not None else 0)
+
     def setUp(self):
         """Setup test environment"""
         # Create configuration mocks
@@ -872,7 +896,13 @@ class TestNPUWorker(TestBase):
             worker.cache_config.gpu_memory_utilization = 0.5
 
             # Test _init_device
-            with patch("vllm_ascend.worker.worker.setup_ascend_local_comm_res") as setup_endpoint:
+            with (
+                patch("vllm_ascend.worker.worker.setup_ascend_local_comm_res") as setup_endpoint,
+                patch(
+                    "vllm_ascend.worker.worker.get_ascend_config",
+                    return_value=SimpleNamespace(enable_op_early_start=None),
+                ),
+            ):
                 result = worker._init_device()
 
             # Both calls must use the mapped visible ordinal, not local_rank.
