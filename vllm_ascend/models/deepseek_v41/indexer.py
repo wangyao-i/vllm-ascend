@@ -35,6 +35,18 @@ from vllm_ascend.worker.device_metadata import (
 )
 
 
+def _hif4() -> bool:
+    from vllm_ascend.device import indexer_c4
+
+    return indexer_c4.hif4_enabled()
+
+
+def _flat_slots(coordinates: torch.Tensor, cache: torch.Tensor) -> torch.Tensor:
+    """Flat row ids for ``device/indexer_c4``'s scatter from ``[T, 2]`` pairs."""
+    coords = coordinates.reshape(-1, 2).to(torch.int64)
+    return coords[:, 0] * cache.shape[1] + coords[:, 1]
+
+
 class DeepseekV41Indexer(nn.Module):
     """Small side attention that selects compressed KV positions.
 
@@ -114,7 +126,7 @@ class DeepseekV41Indexer(nn.Module):
                     f"{prefix}.k_cache_folded",
                     make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size),
                 )
-                if is_candidate_source and uses_a5_packed_cache()
+                if is_candidate_source and uses_a5_packed_cache() and not _hif4()
                 else None
             )
 
@@ -131,6 +143,18 @@ class DeepseekV41Indexer(nn.Module):
         DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache[0]
+        if _hif4():
+            from vllm_ascend.device import indexer_c4
+
+            values, scales = indexer_c4.quantize(key)
+            indexer_c4.scatter_rows(
+                k_cache,
+                scale_cache,
+                _flat_slots(slots, k_cache),
+                values,
+                scales,
+            )
+            return
         if self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False):
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             if self.k_cache_folded is not None:
@@ -201,6 +225,10 @@ class DeepseekV41Indexer(nn.Module):
         return self._output(self.weights_proj, hidden_states).float() * self.weights_scale
 
     def quantize_query(self, query):
+        from vllm_ascend.device import indexer_c4
+
+        if _hif4():
+            return indexer_c4.quantize(query)
         if self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False):
             return quantize_mxfp4_indexer(query)
         if self.fp8_cache:

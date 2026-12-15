@@ -60,6 +60,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     microscaling, and weights are stored in FP8 format with per-group scales.
     """
 
+    quant_type: QuantType = QuantType.W8A8MXFP
     model_dtype = None
     weight_switch_gather_specs = (
         WeightSwitchGatherSpec("weight"),
@@ -74,8 +75,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
-        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        # MXFP8 uses the fixed MX-standard 32-element block: exported weight
+        # scales are (out, in//32) and the operators take per-32 scales. The
+        # description-level "group_size" belongs to the weight-quant part of a
+        # mixed checkpoint (e.g. 64 for W4A4_HIF4) and must not leak in here.
+        self.group_size = 32
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
@@ -294,8 +298,10 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
-        quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        # Same as the linear scheme: the MXFP8 block is fixed at 32, while the
+        # description-level "group_size" describes the W4A4 part of a mixed
+        # checkpoint (e.g. 64 for W4A4_HIF4) and must not leak in here.
+        self.group_size = 32
         ascend_config = get_ascend_config()
         self.dynamic_eplb = False if vllm_config.use_v2_model_runner else ascend_config.eplb_config.dynamic_eplb
         self.use_expert_weight_list = self.dynamic_eplb or vllm_config.parallel_config.enable_eplb

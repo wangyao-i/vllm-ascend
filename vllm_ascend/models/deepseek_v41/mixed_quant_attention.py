@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import torch
+from vllm.logger import logger
 
 from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
@@ -21,20 +22,33 @@ from vllm_ascend.ops.triton.quantize_mxfp4_indexer import (
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
+def _index_quant_mode() -> int:
+    """Quantization mode the delivered QLI/QSLI expects for this cache plane."""
+    from vllm_ascend.device import indexer_c4
+
+    return indexer_c4.quant_mode() if indexer_c4.hif4_enabled() else 1
+
+
 def _common(query, weights, source_cache, source_metadata, compress_ratio, quantized_query, query_scale):
     op_metadata = source_metadata.qli_metadata
     if op_metadata is None:
         raise RuntimeError("A5 QLI metadata was not built")
     wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+    from vllm_ascend.device import indexer_c4
+
+    hif4 = indexer_c4.hif4_enabled()
     if quantized_query is None:
-        quantized_query, query_scale = quantize_mxfp4_indexer(query)
+        if hif4:
+            quantized_query, query_scale = indexer_c4.quantize(query)
+        else:
+            quantized_query, query_scale = quantize_mxfp4_indexer(query)
     query_start_loc = source_metadata.query_start_loc
     return (
         quantized_query,
-        query_scale.unflatten(-1, (2, 2)).contiguous(),
+        query_scale.contiguous() if hif4 else query_scale.unflatten(-1, (2, 2)).contiguous(),
         weights.float().contiguous(),
         source_cache[0],
-        source_cache[1].unflatten(-1, (2, 2)),
+        indexer_c4.scale_view_for_op(source_cache[1]) if hif4 else source_cache[1].unflatten(-1, (2, 2)),
         dict(
             cu_seqlens_q=query_start_loc,
             seqused_k=source_metadata.cache_seq_lens,
@@ -79,18 +93,25 @@ def _qli(
         query_scale,
     )
     common["layout_k"] = "PA_BBND"
-    indices, _, candidate_out, candidate_length = ops.quant_lightning_indexer(
+    result = ops.quant_lightning_indexer(
         q,
         k,
         w,
         qs,
         ks,
         topk,
-        1,
+        _index_quant_mode(),
         candidate_topk_blocks=(candidate_topk_blocks if is_candidate_source else -1),
         candidate_block_size=(candidate_block_size if is_candidate_source else -1),
         **common,
     )
+    if len(result) == 4:
+        indices, _, candidate_out, candidate_length = result
+    else:
+        # Older delivered packages return only (indices, values).
+        indices, _ = result
+        candidate_out = candidates
+        candidate_length = candidate_lengths
     if is_candidate_source:
         candidate_lengths.copy_(candidate_length)
     selected = prepare_indexer_indices(
@@ -144,7 +165,7 @@ def _qsli(
         num_heads_k=1,
         head_dim=q.shape[2] * 2,
         topk=topk,
-        quant_mode=1,
+        quant_mode=_index_quant_mode(),
         candidate_block_size=candidate_block_size,
         mask_mode=3,
         cmp_ratio=compress_ratio,
@@ -161,7 +182,7 @@ def _qsli(
         candidates,
         candidate_lengths,
         topk,
-        1,
+        _index_quant_mode(),
         candidate_block_size,
         **common,
     )
@@ -195,7 +216,12 @@ def run_a5_indexer(
     quantized_query=None,
     query_scale=None,
 ):
-    if uses_candidate_filter:
+    from vllm_ascend.device import indexer_c4
+
+    hif4 = indexer_c4.hif4_enabled()
+    if uses_candidate_filter and hif4:
+        logger.warning_once("HiF4 indexer cache has no folded candidate plane; this layer falls back to QLI")
+    if uses_candidate_filter and not hif4:
         return _qsli(
             query,
             weights,
@@ -345,6 +371,10 @@ def write_index_cache(
 class MixedQuantPackedCacheOps:
     """Packed mixed-quant cache ABI selected by the hardware adaptor."""
 
+    #: Quant mode of the index cache plane. ``attention/dsa_v41.py`` reads it as
+    #: well: the delivered QLI v2 pair tiles its metadata for the operand format,
+    #: so the metadata build and the compute call have to agree on it.
+    index_quant_mode = staticmethod(_index_quant_mode)
     build_packed_cache_slot_mapping = staticmethod(build_packed_cache_slot_mapping)
     build_window_indices = staticmethod(build_window_indices_triton)
     build_smla_metadata = staticmethod(build_smla_metadata)
