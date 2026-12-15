@@ -1,0 +1,8 @@
+pr: 85
+entries:
+  - category: bugfix
+    text: Fixed HiFloat4 same-checkpoint DSpark drafts so they no longer inherit the target checkpoint's global group size; MXFP4 draft layers use their native 32-element block and HiFloat4 shared experts use 64.
+    hardware: [A6]
+  - category: bugfix
+    text: Fixed DFlash and DSpark speculative decoding on hybrid models where the global KV-cache block size is smaller than a group's physical block size, so DCP slot indexing uses the correct per-group block size.
+    hardware: [A6]

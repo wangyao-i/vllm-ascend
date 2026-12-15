@@ -599,14 +599,17 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     assert torch.count_nonzero(speculator._context_slot_mappings) == 0
 
 
-def test_dflash_input_preparation_keeps_physical_and_kernel_block_sizes_separate(monkeypatch):
+def test_dflash_input_preparation_uses_callers_physical_block_size(monkeypatch):
+    """A hybrid model can shrink the global cache_config.block_size to the
+    smallest prefix-cacheable group (8 for HiF4); the physical size forwarded
+    per block table group must drive the DCP slot indexing."""
     kernel = MagicMock()
     monkeypatch.setattr(dflash_module, "prepare_dflash_inputs_triton", kernel)
     inputs = [object() for _ in range(28)]
-    inputs[17] = 16  # Kernel block size, distinct from physical KV blocks.
+    inputs[17] = 128  # This group's physical KV block size.
     inputs[-1] = True  # sample_from_anchor
 
-    dflash_module.prepare_dflash_inputs_factory(128)(*inputs)
+    dflash_module.prepare_dflash_inputs_factory(8)(*inputs)
 
     kernel.assert_called_once_with(*inputs, num_reqs_override=None, kv_cache_block_size=128)
 
@@ -638,7 +641,7 @@ def test_dflash_input_preparation_restores_kernel_block_size_on_main(monkeypatch
     inputs[16] = block_table
     inputs[17] = 384  # Physical KV block size forwarded by the DFlash caller.
     inputs[-1] = True  # sample_from_anchor
-    dflash_module.prepare_dflash_inputs_factory(384, block_tables)(*inputs)
+    dflash_module.prepare_dflash_inputs_factory(8, block_tables)(*inputs)
 
     restored = kernel.call_args.args[17]
     assert restored == 128
