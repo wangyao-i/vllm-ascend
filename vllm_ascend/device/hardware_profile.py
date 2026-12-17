@@ -138,6 +138,7 @@ class HardwareCapability(Enum):
     # Create the local communication resource used by supported KV-transfer deployments.
     LOCAL_KV_COMM_RESOURCE = auto()
     DISABLE_OP_EARLY_START = auto()
+    FUSED_GDN_PREPARE = auto()
     # Use vLLM-Ascend's custom BGMV/SGMV LoRA kernels when rank constraints also pass.
     LORA_CUSTOM_OPS = auto()
     # Use the token-fused MLA cache protocol for eligible FlashMLA models.
@@ -433,6 +434,7 @@ _A6_UNSUPPORTED_CAPABILITIES = frozenset(
 )
 _A6_CAPABILITIES = (_A5_CAPABILITIES - _A6_UNSUPPORTED_CAPABILITIES) | {
     HardwareCapability.DISABLE_OP_EARLY_START,
+    HardwareCapability.FUSED_GDN_PREPARE,
     # Requires the Triton backend to use the A6 core counts for AutoBlockify.
     HardwareCapability.SPLIT_QKV_RMSNORM_MROPE,
 }
