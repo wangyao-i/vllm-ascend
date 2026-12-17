@@ -299,6 +299,8 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
 @pytest.mark.parametrize("fusion_available", [False, True])
 def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, fusion_available):
     layer = _make_layer()
+    layer.dt_bias = torch.tensor([0.25], dtype=torch.bfloat16)
+    layer._recurrent_dt_bias_fp32 = layer.dt_bias.float()
     width = 128
     layer.key_dim = layer.value_dim = layer.head_k_dim = layer.head_v_dim = width
     packed = torch.arange(4 * 3 * width, dtype=torch.float32).reshape(4, 3 * width).to(torch.bfloat16)
@@ -351,9 +353,12 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, fusion_avai
             )
             torch.testing.assert_close(kwargs["g"], a)
             torch.testing.assert_close(kwargs["beta"], b)
-            assert kwargs["dt_bias"].dtype == torch.float32
+            assert kwargs["dt_bias"] is layer._recurrent_dt_bias_fp32
+            assert all(x.stride() == (3 * width, width, 1) for x in (q, k, v))
+            assert [x.storage_offset() for x in (q, k, v)] == [0, width, 2 * width]
         else:
             assert "use_gate_in_kernel" not in kwargs
+            assert all(x.is_contiguous() for x in (q, k, v))
         if speculative:
             torch.testing.assert_close(kwargs["num_accepted_tokens"], torch.tensor([1, 2], dtype=torch.int32))
         return v.clone()
