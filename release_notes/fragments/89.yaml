@@ -1,0 +1,6 @@
+pr: 89
+entries:
+  - category: performance
+    text: >-
+      On A6 with a compatible FLA backend, recurrent GDN decode can reuse
+      packed QKV views and cache the FP32 gate bias across decoding steps.
