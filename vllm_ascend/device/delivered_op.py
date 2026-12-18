@@ -5,7 +5,7 @@
 的命名也不一致（9.2 的 ``kv_compress_epilog`` 不带前缀，``quant_lightning_indexer`` 带
 ``npu_``；9.3 全部不带）。调用点统一写不带前缀的名字，由这里按「包 → 前缀」各试一次。
 
-DSv4 路径里只有少数算子走交付包（compressor、QLI、hc_pre、kv_compress_epilog、kpool 的
+DSv4 路径里只有少数算子走交付包（QLI、hc_pre、kv_compress_epilog、kpool 的
 key_pool/pool_key_indexer），其余全是树内 ``_C_ascend``；所以这里只做解析，不放任何 shim。
 
 A6 图模式补充（ACLGraph 捕获三禁之「不 import」）：交付包的首次 import 会触发

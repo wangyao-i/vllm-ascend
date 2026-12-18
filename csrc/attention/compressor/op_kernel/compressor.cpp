@@ -51,7 +51,13 @@ __global__ __aicore__ void compressor(
     __gm__ uint8_t *workspace,
     __gm__ uint8_t *tiling) {
     REGISTER_TILING_DEFAULT(optiling::CompressorTilingData);
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
+    // A6 (ascend960dt/pr) exposes 64 AIC and 64 AIV. A 1:2 request makes every
+    // AIC wait forever for a second AIV that is never scheduled.
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
     GET_TILING_DATA_WITH_STRUCT(optiling::CompressorTilingData, tilingDataIn, tiling);
     if constexpr (static_cast<TEMPLATE_ID>(TemplateId) == TEMPLATE_ID::EMPTY_X) {
         return;

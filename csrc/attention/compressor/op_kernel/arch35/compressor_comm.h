@@ -25,6 +25,15 @@
 using namespace AscendC;
 
 namespace Compressor {
+// Number of AIV blocks the runtime pairs with one AIC block.
+//   2 -> ascend950 family (KERNEL_TYPE_MIX_AIC_1_2)
+//   1 -> A6 / ascend960dt / ascend960pr (KERNEL_TYPE_MIX_AIC_1_1, 64 AIC : 64 AIV)
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
+constexpr uint32_t AIV_PER_AIC = 1;
+#else
+constexpr uint32_t AIV_PER_AIC = 2;
+#endif
+
 template <typename T>
 __aicore__ inline T CeilDivT(T num1, T num2)
 {

@@ -12,6 +12,7 @@ from vllm_ascend.models.deepseek_v4.compressor import (
     AscendCompressorMetadata,
     AscendCompressorStateCache,
     Compressor,
+    _compressor_op,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 
@@ -164,6 +165,55 @@ class TestCompressorForward:
         assert call.kwargs["start_pos"] is cache_req_metadata.start_pos
         assert call.kwargs["cmp_ratio"] == compress_ratio
         assert call.kwargs["coff"] == expected_coff
+
+
+class TestCompressorOp:
+    def test_calls_the_in_tree_compressor(self):
+        x = torch.empty((2, 4))
+        wkv = torch.empty((4, 4))
+        wgate = torch.empty((4, 4))
+        state_cache = torch.empty((1, 2, 4))
+        ape = torch.empty((4, 4))
+        norm_weight = torch.empty(4)
+        rope_sin = torch.empty((2, 2))
+        rope_cos = torch.empty((2, 2))
+        state_block_table = torch.tensor([[1]], dtype=torch.int32)
+        cu_seqlens = torch.tensor([0, 2], dtype=torch.int32)
+        start_pos = torch.tensor([0], dtype=torch.int32)
+        sentinel = object()
+
+        with patch.object(torch.ops._C_ascend, "compressor", create=True, return_value=sentinel) as op:
+            result = _compressor_op(
+                x,
+                wkv,
+                wgate,
+                state_cache,
+                ape,
+                norm_weight,
+                rope_sin,
+                rope_cos,
+                state_block_table=state_block_table,
+                cu_seqlens=cu_seqlens,
+                seqused=None,
+                start_pos=start_pos,
+                rope_head_dim=2,
+                cmp_ratio=4,
+                coff=2,
+                norm_eps=1e-6,
+                rotary_mode=2,
+                cache_mode=1,
+            )
+
+        assert result is sentinel
+        args = op.call_args.args
+        assert args[0] is x
+        assert args[3] is state_cache
+        assert args[5] is norm_weight
+        assert args[6] is rope_sin
+        assert op.call_args.kwargs["state_block_table"] is state_block_table
+        assert op.call_args.kwargs["start_pos"] is start_pos
+        assert op.call_args.kwargs["cmp_ratio"] == 4
+        assert op.call_args.kwargs["cache_mode"] == 1
 
 
 class TestCompressorStateCache:

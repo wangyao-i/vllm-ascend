@@ -1185,13 +1185,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         )
 
     def enable_device_metadata(self) -> None:
-        # A6 实验：eager+prefill 下异步元数据握手会永久阻塞（见 NOTES-2026-11-14），
-        # 用 A6_NO_DEVICE_METADATA=1 强制走同步构建。
-        import os as _os
-
-        if _os.environ.get("A6_NO_DEVICE_METADATA") == "1":
-            self._device_metadata_enabled = False
-            return
         self._device_metadata_enabled = True
         if self.compressor_ratio > 1 and self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL:
             max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
