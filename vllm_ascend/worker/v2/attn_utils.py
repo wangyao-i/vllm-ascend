@@ -530,6 +530,7 @@ def build_attn_metadata(
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
+    shared_gdn_layouts = {} if full_graph_mode and not for_cudagraph_capture and pcp_context is None else None
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -686,11 +687,26 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
-                    metadata = attn_metadata_builder.build(
-                        common_prefix_len=0,
-                        common_attn_metadata=variant_common,
-                        **attn_metadata_extra_kwargs,
-                    )
+                    if shared_gdn_layouts is not None and isinstance(
+                        attn_metadata_builder, GDNAttentionMetadataBuilder
+                    ):
+                        from vllm_ascend.ops.gdn_attn_builder import gdn_decode_layouts
+
+                        layout_scope = gdn_decode_layouts.set(shared_gdn_layouts)
+                        try:
+                            metadata = attn_metadata_builder.build(
+                                common_prefix_len=0,
+                                common_attn_metadata=variant_common,
+                                **attn_metadata_extra_kwargs,
+                            )
+                        finally:
+                            gdn_decode_layouts.reset(layout_scope)
+                    else:
+                        metadata = attn_metadata_builder.build(
+                            common_prefix_len=0,
+                            common_attn_metadata=variant_common,
+                            **attn_metadata_extra_kwargs,
+                        )
                 if isinstance(attn_metadata_builder, QSAMetadataBuilder):
                     # Per-batch live prefixes from CPU scheduling metadata;
                     # QSA owns cropping before native LI V2, without NPU reads.
