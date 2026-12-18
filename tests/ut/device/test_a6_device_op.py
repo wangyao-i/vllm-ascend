@@ -49,7 +49,8 @@ def test_a6_scatter_preserves_original_views(row_stride, dtype):
 
 
 @pytest.mark.parametrize("page_step", [1, 2])
-def test_a6_indexer_adapts_v2_offsets_and_weights(page_step):
+@pytest.mark.parametrize("topk_kwargs", [{}, {"topk": 512}])
+def test_a6_indexer_adapts_v2_offsets_and_weights(page_step, topk_kwargs):
     query = torch.zeros(3, 32, 128, dtype=torch.bfloat16)
     key = torch.zeros(2 * page_step, 128, 1, 128, dtype=torch.bfloat16)[::page_step]
     key_stride = key.stride()
@@ -57,13 +58,12 @@ def test_a6_indexer_adapts_v2_offsets_and_weights(page_step):
     cumulative_query = torch.tensor([1, 3], dtype=torch.int64)
     lengths = torch.tensor([128, 256], dtype=torch.int64)
     block_table = torch.tensor([[0, 0], [0, 1]], dtype=torch.int32)
-    expected = torch.zeros(3, 1, 2048, dtype=torch.int32)
-    with (
-        mock.patch.object(
-            torch.ops._C_ascend, "npu_lightning_indexer_v2", create=True, return_value=(expected, None)
-        ) as indexer,
-        mock.patch.object(torch.ops._C_ascend, "npu_lightning_indexer_v2_metadata", create=True) as metadata,
-    ):
+    topk = topk_kwargs.get("topk", 2048)
+    expected = torch.zeros(3, 1, topk, dtype=torch.int32)
+    indexer = mock.Mock(return_value=(expected, None))
+    metadata = mock.Mock(return_value=torch.empty(1024, dtype=torch.int32))
+    ops = {"lightning_indexer": indexer, "lightning_indexer_metadata": metadata}
+    with mock.patch.object(device_op, "delivered_op", side_effect=ops.__getitem__):
         result = A6DeviceAdaptor.indexer_select_post_process(
             query,
             None,
@@ -78,6 +78,7 @@ def test_a6_indexer_adapts_v2_offsets_and_weights(page_step):
             False,
             False,
             False,
+            **topk_kwargs,
         )
     assert result is expected
     indexer.assert_called_once()
@@ -85,8 +86,10 @@ def test_a6_indexer_adapts_v2_offsets_and_weights(page_step):
     call = indexer.call_args
     assert call.args[0] is query and call.args[1] is key
     assert key.stride() == key_stride
-    assert call.args[3] == 2048
-    assert metadata.call_args.args == (32, 1, 128, 2048)
+    assert call.kwargs["topk"] == metadata.call_args.kwargs["topk"] == topk
+    assert metadata.call_args.kwargs["num_heads_q"] == 32
+    assert metadata.call_args.kwargs["num_heads_k"] == 1
+    assert metadata.call_args.kwargs["head_dim"] == 128
     assert call.args[2].dtype == torch.float32
     assert call.kwargs["block_table"] is block_table
     assert call.kwargs["layout_k"] == "PA_BBND"
@@ -95,6 +98,31 @@ def test_a6_indexer_adapts_v2_offsets_and_weights(page_step):
     torch.testing.assert_close(call.kwargs["cu_seqlens_q"], torch.tensor([0, 1, 3], dtype=torch.int32))
     torch.testing.assert_close(call.kwargs["seqused_k"], lengths.to(torch.int32))
     torch.testing.assert_close(cumulative_query, torch.tensor([1, 3], dtype=torch.int64))
+
+
+def test_a6_nope_sfa_uses_delivered_op_and_restores_query_heads():
+    query = torch.ones(1, 96, 512, dtype=torch.bfloat16)
+    kv = torch.zeros(1, 128, 1, 512, dtype=query.dtype)
+    lengths = torch.ones(1, dtype=torch.int32)
+    output = torch.randn(1, 128, 512, dtype=query.dtype)
+    with mock.patch.object(device_op, "delivered_op") as resolve:
+        resolve.return_value.return_value = (output, None, None)
+        result = A6DeviceAdaptor.execute_sparse_flash_attention_process(
+            SimpleNamespace(qk_rope_head_dim=0, scale=1.0),
+            query,
+            None,
+            (kv,),
+            torch.zeros(1, 1, 2048, dtype=torch.int32),
+            SimpleNamespace(block_table=torch.zeros(1, 1, dtype=torch.int32)),
+            lengths,
+            lengths,
+        )
+    resolve.assert_called_once_with("sparse_flash_attention")
+    args = resolve.return_value.call_args.kwargs
+    assert args["key"] is kv and args["value"] is kv
+    assert args["query_rope"] is None and args["key_rope"] is None
+    torch.testing.assert_close(args["query"], torch.nn.functional.pad(query, (0, 0, 0, 32)))
+    torch.testing.assert_close(result, output[:, :96])
 
 
 def test_a6_adaptor_and_capabilities():
@@ -107,7 +135,7 @@ def test_a6_adaptor_and_capabilities():
     assert not profile.supports(device_op.HardwareCapability.GRAPH_MULS_ADD_FUSION)
     assert not profile.supports(device_op.HardwareCapability.ADD_RMS_NORM_BIAS_OP)
     assert not profile.supports(device_op.HardwareCapability.GEMMA_RMS_NORM_OP)
-    assert not profile.supports(device_op.HardwareCapability.SPLIT_QKV_RMSNORM_MROPE)
+    assert profile.pack_prompt_mask_from_bytes
 
 
 def test_a6_fp8_indexer_keeps_delivered_operator(monkeypatch):
@@ -127,7 +155,7 @@ def test_a6_fp8_indexer_keeps_delivered_operator(monkeypatch):
     with (
         mock.patch.object(A6DeviceAdaptor, "get_dsa_lightning_indexer_op", return_value=operator),
         mock.patch.object(A6DeviceAdaptor, "get_dsa_lightning_indexer_metadata_op", metadata),
-        mock.patch.object(device_op, "lightning_indexer_v2") as bf16_ops,
+        mock.patch.object(device_op, "delivered_op") as bf16_ops,
     ):
         result = A6DeviceAdaptor.indexer_select_post_process(
             query,
@@ -149,6 +177,7 @@ def test_a6_fp8_indexer_keeps_delivered_operator(monkeypatch):
     operator.assert_called_once()
     metadata.assert_called_once()
     call = operator.call_args.kwargs
+    assert call["topk"] == metadata.call_args.kwargs["topk"] == 2048
     assert call["key"] is key
     assert call["weights"].dtype == torch.float32
     assert call["key_dequant_scale"].shape == key.shape[:-1]

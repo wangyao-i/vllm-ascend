@@ -21,6 +21,8 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.worker.v2.sample import penalties
 from vllm_ascend.worker.v2.sample.penalties import VOCAB_BLOCK_SIZE, apply_penalties
 
@@ -87,6 +89,37 @@ def _set_cores(monkeypatch: pytest.MonkeyPatch, num_cores: int) -> None:
     """get_vectorcore_num() asserts unless device properties were initialised,
     which does not happen on CPU, so pin it the way the other worker UTs do."""
     monkeypatch.setattr(penalties, "get_vectorcore_num", lambda: num_cores)
+
+
+@pytest.mark.parametrize("device,from_bytes", [(AscendDeviceType.A6, True), (AscendDeviceType.A5, False)])
+def test_bincount_passes_padded_flags_in_device_layout(monkeypatch, device, from_bytes):
+    pack = _FakeKernel()
+    _set_cores(monkeypatch, 1)
+    monkeypatch.setattr(penalties, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(penalties, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(penalties, "_pack_prompt_bin_mask_kernel", pack)
+    lengths = torch.zeros(1, dtype=torch.int32)
+    counts = torch.ones(2, 33, dtype=torch.int32)
+    penalties.bincount(
+        torch.tensor([1]),
+        torch.empty(2, 0, dtype=torch.int32),
+        lengths,
+        lengths,
+        torch.empty(2, 2, dtype=torch.int32),
+        counts,
+        max_prefill_len=0,
+    )
+    assert len(pack.calls) == 1
+    _, args, kwargs = pack.calls[0]
+    assert kwargs["PACK_FROM_BYTES"] is from_bytes
+    flags = args[1]
+    assert isinstance(flags, torch.Tensor)
+    assert flags.dtype == (torch.int8 if from_bytes else torch.int32)
+    assert flags.shape == (1, 64 if from_bytes else 16)
+    assert args[2] == flags.stride(0)
+    torch.testing.assert_close(flags, torch.zeros_like(flags))
+    torch.testing.assert_close(counts[0], torch.ones_like(counts[0]))
+    torch.testing.assert_close(counts[1], torch.zeros_like(counts[1]))
 
 
 # --------------------------------------------------------------------------
