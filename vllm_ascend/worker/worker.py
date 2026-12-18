@@ -464,6 +464,7 @@ class NPUWorker(WorkerBase):
         # Layerwise postprocessing is the last write to the weights, so the
         # value-derived caches are refreshed after it, not only per chunk.
         self._reset_weight_dependent_caches(self.model_runner.model)
+        self._refresh_recurrent_gate_biases()
         self._weight_update_active = False
 
     def shutdown(self) -> None:
@@ -1002,6 +1003,7 @@ class NPUWorker(WorkerBase):
 
         with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
+            self._refresh_recurrent_gate_biases()
 
         if getattr(self, "use_v2_model_runner", False) and has_ec_transfer():
             get_ec_transfer().start_worker_services()
@@ -1511,8 +1513,17 @@ class NPUWorker(WorkerBase):
     def update_config(self, overrides: dict[str, Any]) -> None:
         self.model_runner.update_config(overrides)
 
+    def _refresh_recurrent_gate_biases(self) -> None:
+        if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
+            return
+        # Keep optional FLA dependencies out of workers without native fusion.
+        from vllm_ascend.ops.gdn import refresh_recurrent_gate_biases
+
+        refresh_recurrent_gate_biases(self.model_runner.get_model())
+
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
+        self._refresh_recurrent_gate_biases()
 
     def check_health(self) -> None:
         import subprocess
