@@ -28,6 +28,13 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_kimi_k31_config.py:
+#   Target: vllm.transformers_utils.config._CONFIG_REGISTRY.
+#   Why: vLLM 0.32.0 has Kimi K3 but does not expose K3.1's nested DSA schema.
+#   How: Register dedicated outer/text configs while retaining the Kimi K3 model base.
+#   Related PR: Ascend integration #20878; no vLLM 0.32.0 native K3.1 config exists.
+#   Future plan: Remove when the supported vLLM release natively registers Kimi K3.1.
+# --------------------------------
 # * worker/patch_kda_recoverssm.py:
 #   Target: Kimi KDA's KDARecoverSSMCommitContext module binding.
 #   Why: The upstream metadata builder imports its CUDA context directly.

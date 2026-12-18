@@ -30,6 +30,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     ReplicatedLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -39,6 +40,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.deepseek_v2 import DeepseekV2MLAAttention
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.kimi_k25_vit import (
     KimiK25MultiModalProjector,
@@ -501,6 +504,38 @@ class AscendKimiMLAAttention(UpstreamKimiMLAAttention):
         return self.mla_attn(positions, hidden_states)
 
 
+class AscendKimiDSAAttention(AscendKimiMLAAttention):
+    """Kimi projections and output gate on the shared DeepSeek SFA stack."""
+
+    def __init__(self, config, vllm_config: VllmConfig, prefix: str, topk_indices_buffer) -> None:
+        DeepseekV2MLAAttention.__init__(
+            self,
+            vllm_config=vllm_config,
+            config=copy(config),
+            hidden_size=config.hidden_size,
+            num_heads=config.num_attention_heads,
+            qk_nope_head_dim=config.qk_nope_head_dim,
+            qk_rope_head_dim=config.qk_rope_head_dim,
+            v_head_dim=config.v_head_dim,
+            q_lora_rank=config.q_lora_rank,
+            kv_lora_rank=config.kv_lora_rank,
+            max_position_embeddings=config.max_position_embeddings,
+            cache_config=vllm_config.cache_config,
+            quant_config=vllm_config.quant_config,
+            prefix=prefix,
+            topk_indices_buffer=topk_indices_buffer,
+        )
+        if config.mla_use_output_gate:
+            self.g_proj = ColumnParallelLinear(
+                config.hidden_size,
+                config.num_attention_heads * config.v_head_dim,
+                bias=False,
+                quant_config=vllm_config.quant_config,
+                prefix=f"{prefix}.g_proj",
+            )
+            self.impl.g_proj = self.g_proj
+
+
 class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
     """Upstream Kimi decoder structure with Ascend attention backends."""
 
@@ -510,6 +545,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         vllm_config: VllmConfig,
         prefix: str = "",
         use_sequence_parallel: bool = False,
+        topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         """Select KDA or no-RoPE MLA and configure the layer residual path."""
         nn.Module.__init__(self)
@@ -527,6 +563,8 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
                 vllm_config,
                 prefix=f"{prefix}.self_attn",
             )
+        elif getattr(config, "dsa_config", None) is not None and config.is_dsa_layer(layer_idx):
+            self.self_attn = AscendKimiDSAAttention(config, vllm_config, f"{prefix}.self_attn", topk_indices_buffer)
         else:
             qk_nope_head_dim = config.qk_nope_head_dim
             qk_rope_head_dim = config.qk_rope_head_dim
@@ -773,6 +811,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         "f_a_proj",
         "g_proj",
     ]
+    packed_modules_mapping["wk_weights_proj"] = ["wk", "weights_proj"]
     # Legacy Qwen3 GQA DSpark checkpoints consume the materialized input
     # to each selected Kimi layer. MLA DSpark checkpoints consume the raw
     # prefix-sum stream used by upstream vLLM, so keep that as the default.
@@ -815,12 +854,24 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        topk_indices_buffer = (
+            torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                config.index_topk,
+                dtype=torch.int32,
+                device=current_platform.device_type,
+            )
+            if getattr(config, "dsa_config", None) is not None
+            else None
+        )
+
         def get_layer(prefix: str):
             return AscendKimiDecoderLayer(
                 config,
                 vllm_config,
                 prefix,
                 use_sequence_parallel=self.use_sequence_parallel,
+                topk_indices_buffer=topk_indices_buffer,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -888,9 +939,12 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         self,
         weights: Iterable[tuple[str, torch.Tensor] | tuple[str, torch.Tensor, dict[str, Any]]],
     ) -> set[str]:
-        """Reuse upstream loading with Ascend KDA gates and EPLB replicas."""
+        """Load standalone DSA parameters before upstream packed mappings and EPLB."""
         params_dict = dict(self.named_parameters())
+        direct_loaded_params: set[str] = set()
         gate_mapping = (
+            (".indexer.wk.", ".indexer.wk_weights_proj.", 0),
+            (".indexer.weights_proj.", ".indexer.wk_weights_proj.", 1),
             (".b_proj.weight", ".fused_bfg_proj.weight", 0),
             (".f_a_proj.weight", ".fused_bfg_proj.f_a_weight", None),
             (".f_b_proj.weight", ".fused_bfg_proj.f_b_weight", None),
@@ -900,6 +954,15 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         def remap_mixed_gate_weights():
             for args in weights:
                 name, loaded_weight = args[:2]
+                # DSA retains an independent output gate; do not map it into
+                # the KDA packed projection when the exact parameter exists.
+                if ".g_proj." in name and name in params_dict:
+                    param = params_dict[name]
+                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                    kwargs = args[2] if len(args) > 2 else {}
+                    weight_loader(param, loaded_weight, **kwargs)
+                    direct_loaded_params.add(name)
+                    continue
                 for source, target, shard_id in gate_mapping:
                     if source not in name:
                         continue
@@ -907,14 +970,28 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                     if mapped_name in params_dict:
                         kwargs = dict(args[2]) if len(args) > 2 else {}
                         kwargs["loaded_shard_id"] = shard_id
-                        yield mapped_name, loaded_weight, kwargs
+                        if ".self_attn.indexer." in mapped_name:
+                            param = params_dict[mapped_name]
+                            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                            weight_loader(param, loaded_weight, **kwargs)
+                            direct_loaded_params.add(mapped_name)
+                        else:
+                            yield mapped_name, loaded_weight, kwargs
                         break
                 else:
-                    yield args
+                    if ".self_attn.indexer." in name and name in params_dict:
+                        param = params_dict[name]
+                        weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                        kwargs = args[2] if len(args) > 2 else {}
+                        weight_loader(param, loaded_weight, **kwargs)
+                        direct_loaded_params.add(name)
+                    else:
+                        yield args
 
-        return super().load_weights(
+        loaded_params = super().load_weights(
             load_eplb_expert_weights(self, remap_mixed_gate_weights(), self.n_redundant_experts)
         )
+        return loaded_params | direct_loaded_params
 
     def forward(
         self,

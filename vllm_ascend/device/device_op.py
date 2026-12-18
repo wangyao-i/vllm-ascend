@@ -26,10 +26,9 @@ import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device import utils as device_utils
-from vllm_ascend.device.delivered_op import delivered_op_or_none
+from vllm_ascend.device.delivered_op import delivered_op, delivered_op_or_none
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.paged_mla_cache_read import try_load_strided_mla_cache
-from vllm_ascend.ops.lightning_indexer_v2 import lightning_indexer_v2, lightning_indexer_v2_metadata
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
@@ -47,6 +46,8 @@ if TYPE_CHECKING:
 ACL_HOST_REG_MAPPED = 0x2
 ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
+_SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
+_SFA_PADDED_QUERY_GROUP_SIZE = 128
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
@@ -572,6 +573,17 @@ class BaseDeviceAdaptor:
             # NoPE sparse MLA has one latent KV cache and no RoPE inputs.
             nope = sfa_impl.qk_rope_head_dim == 0
             key_rope = None if nope else kv_cache[1]
+            num_kv_heads = kv.shape[2]
+            query_group_size = ql_nope.shape[1] // num_kv_heads
+            pad_query_groups = _SFA_MAX_GENERIC_QUERY_GROUP_SIZE < query_group_size < _SFA_PADDED_QUERY_GROUP_SIZE
+            if pad_query_groups:
+                # Non-quantized MLA SFA accepts query groups 1..64 or 128.
+                # Kimi K3.1 TP1 runs 96 query heads; heads attend
+                # independently, so zero-pad to 128 and slice the output back.
+                padding = (0, 0, 0, _SFA_PADDED_QUERY_GROUP_SIZE - query_group_size)
+                ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
+                if q_pe is not None:
+                    q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=ql_nope,
                 key=kv,
@@ -590,6 +602,17 @@ class BaseDeviceAdaptor:
                 attention_mode=2,
                 return_softmax_lse=return_lse,
             )
+            if pad_query_groups:
+                output, softmax_max, softmax_sum = result
+                output = (
+                    output.unflatten(1, (num_kv_heads, _SFA_PADDED_QUERY_GROUP_SIZE))[:, :, :query_group_size]
+                    .flatten(1, 2)
+                    .contiguous()
+                )
+                if return_lse:
+                    softmax_max = softmax_max[..., :query_group_size].contiguous()
+                    softmax_sum = softmax_sum[..., :query_group_size].contiguous()
+                result = (output, softmax_max, softmax_sum)
         if not isinstance(result, tuple):
             if return_lse:
                 raise RuntimeError("Sparse flash attention did not return softmax max/sum for DCP LSE merge.")
@@ -2260,8 +2283,8 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
                 max_seqlen_q=-1,
                 **layout,
             )
-            metadata = lightning_indexer_v2_metadata(**meta_kwargs)
-            indices, _ = lightning_indexer_v2(
+            metadata = delivered_op("lightning_indexer_metadata")(**meta_kwargs)
+            indices, _ = delivered_op("lightning_indexer")(
                 query,
                 key,
                 weights,

@@ -58,12 +58,10 @@ def test_a6_indexer_adapts_v2_offsets_and_weights(page_step):
     lengths = torch.tensor([128, 256], dtype=torch.int64)
     block_table = torch.tensor([[0, 0], [0, 1]], dtype=torch.int32)
     expected = torch.zeros(3, 1, 2048, dtype=torch.int32)
-    with (
-        mock.patch.object(
-            torch.ops._C_ascend, "npu_lightning_indexer_v2", create=True, return_value=(expected, None)
-        ) as indexer,
-        mock.patch.object(torch.ops._C_ascend, "npu_lightning_indexer_v2_metadata", create=True) as metadata,
-    ):
+    indexer = mock.Mock(return_value=(expected, None))
+    metadata = mock.Mock(return_value=torch.empty(1024, dtype=torch.int32))
+    ops = {"lightning_indexer": indexer, "lightning_indexer_metadata": metadata}
+    with mock.patch.object(device_op, "delivered_op", side_effect=ops.__getitem__):
         result = A6DeviceAdaptor.indexer_select_post_process(
             query,
             None,
@@ -85,8 +83,10 @@ def test_a6_indexer_adapts_v2_offsets_and_weights(page_step):
     call = indexer.call_args
     assert call.args[0] is query and call.args[1] is key
     assert key.stride() == key_stride
-    assert call.args[3] == 2048
-    assert metadata.call_args.args == (32, 1, 128, 2048)
+    assert call.kwargs["topk"] == metadata.call_args.kwargs["topk"] == 2048
+    assert metadata.call_args.kwargs["num_heads_q"] == 32
+    assert metadata.call_args.kwargs["num_heads_k"] == 1
+    assert metadata.call_args.kwargs["head_dim"] == 128
     assert call.args[2].dtype == torch.float32
     assert call.kwargs["block_table"] is block_table
     assert call.kwargs["layout_k"] == "PA_BBND"
@@ -125,7 +125,7 @@ def test_a6_fp8_indexer_keeps_delivered_operator():
     with (
         mock.patch.object(A6DeviceAdaptor, "get_dsa_lightning_indexer_op", return_value=operator),
         mock.patch.object(A6DeviceAdaptor, "get_dsa_lightning_indexer_metadata_op", metadata),
-        mock.patch.object(device_op, "lightning_indexer_v2") as bf16_ops,
+        mock.patch.object(device_op, "delivered_op") as bf16_ops,
     ):
         result = A6DeviceAdaptor.indexer_select_post_process(
             query,

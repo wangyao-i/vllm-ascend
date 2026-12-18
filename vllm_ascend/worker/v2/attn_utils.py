@@ -1435,6 +1435,35 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = step_backing[start:end]
             continue
 
+        if hybrid_backing is not None and any(
+            isinstance(layer_kv_cache_spec[name], AscendSFAIndexerCacheSpec) for name in shared_names
+        ):
+            # The V2 reshape expects the indexer raw as a K/scale tuple even
+            # without a quantization scale; keep the paired region in the
+            # hybrid backing rather than allocating a separate buffer.
+            if any(layer_kv_cache_spec[name].scale_dim for name in shared_names):
+                raise ValueError("Quantized indexer caches are unsupported in hybrid KV layouts.")
+            for layer_idx, layer_name in enumerate(shared_names):
+                layer_spec = layer_kv_cache_spec[layer_name]
+                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                if (
+                    kv_cache_tensor.layer_stride != layer_size
+                    or kv_cache_tensor.block_stride != layer_spec.page_size_bytes
+                ):
+                    raise ValueError(
+                        "Ascend hybrid KV cache requires contiguous per-layer "
+                        f"views, but {layer_name} has layer_stride="
+                        f"{kv_cache_tensor.layer_stride}, block_stride="
+                        f"{kv_cache_tensor.block_stride}, page_size="
+                        f"{layer_spec.page_size_bytes}."
+                    )
+                start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
+                end = start + layer_size
+                if end > hybrid_backing.numel():
+                    raise ValueError(f"Hybrid KV cache view for {layer_name} exceeds the backing allocation.")
+                kv_cache_raw_tensors[layer_name] = (hybrid_backing[start:end],)
+            continue
+
         if hybrid_backing is not None:
             for layer_idx, layer_name in enumerate(shared_names):
                 layer_spec = layer_kv_cache_spec[layer_name]
