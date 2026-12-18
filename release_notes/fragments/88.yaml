@@ -1,0 +1,6 @@
+pr: 88
+entries:
+  - category: performance
+    text: >-
+      On A6, eligible packed Qwen GDN projections now use one Triton kernel
+      to prepare QKV and gate inputs and zero the attention output buffer.
