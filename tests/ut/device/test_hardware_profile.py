@@ -196,6 +196,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
             HardwareCapability.ENGRAM_MXFP8,
             HardwareCapability.ENGRAM_UNROTATED_GATE,
+            HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,
