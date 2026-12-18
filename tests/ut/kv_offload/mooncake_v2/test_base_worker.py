@@ -139,8 +139,26 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
 
 
 @pytest.mark.parametrize(
+    "block_shape",
+    [
+        pytest.param((4, 8, 512, 32), id="pa-nz-kv"),
+        pytest.param((4, 32, 8, 16, 1), id="k-scale"),
+        pytest.param((4, 8, 16, 32, 1), id="v-scale"),
+    ],
+)
+def test_transfer_block_shape_preserves_packed_mxfp8_layout(block_shape) -> None:
+    # Adjacent blocks can be separated by other components of the same packet.
+    cache = torch.empty((2, 2, *block_shape), dtype=torch.uint8)[:, 0]
+    assert not cache.is_contiguous()
+    spec = make_full_spec(num_kv_heads=4)
+    assert MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, cache) == block_shape
+
+
+@pytest.mark.parametrize(
     ("heads", "shape", "step", "error"),
     [
+        (2, (2, 4, 8, 16, 32), 1, "does not match"),
+        (4, (2, 4, 8, 16, 32), 2, "contiguous bytes"),
         (2, (2, 16, 2, 8), 1, "exactly one KV head"),
         (16, (2, 16, 16, 8), 1, "cannot distinguish HND from NHD"),
         (1, (2, 16, 1, 16), 2, "contiguous bytes"),

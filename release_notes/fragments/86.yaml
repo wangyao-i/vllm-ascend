@@ -1,0 +1,4 @@
+pr: 86
+entries:
+  - category: bugfix
+    text: Fixed MooncakeConnectorV2 registration of packed MXFP8 KV and scale blocks during disaggregated prefill and decode.
