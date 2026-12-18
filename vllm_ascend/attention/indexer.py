@@ -189,7 +189,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 "Indexer backend requires the vLLM indexer module to expose "
                 "its k_cache (registered by the attention layer); got None."
             )
-        self.qk_rope_head_dim = qk_rope_head_dim
+        # Indexer RoPE is independent of the main MLA projection dimensions.
+        self.qk_rope_head_dim = getattr(getattr(vllm_indexer, "config", None), "index_rope_dim", qk_rope_head_dim)
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
         self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
@@ -210,7 +211,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         model_type = get_current_vllm_config().model_config.hf_config.model_type
         self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
-        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa"]
+        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
@@ -335,13 +336,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li = self.k_norm(k_li).unsqueeze(1)
         k_li = k_li.view(-1, 1, self.head_dim)
 
-        if HAS_TRITON:
+        if self.qk_rope_head_dim and HAS_TRITON:
             cos = cos.view(-1, self.qk_rope_head_dim)
             sin = sin.view(-1, self.qk_rope_head_dim)
             k_li = rope_forward_triton_siso(
                 k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
             )
-        else:
+        elif self.qk_rope_head_dim:
             k_li_pe, k_li_nope = torch.split(
                 k_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
             )
@@ -482,11 +483,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         else:
             q_li, _ = self.wq_b(q_c)
         q_li = q_li.view(-1, self.n_head, self.head_dim)
-        if HAS_TRITON:
+        if self.qk_rope_head_dim and HAS_TRITON:
             q_li = rope_forward_triton_siso(
                 q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
             )
-        else:
+        elif self.qk_rope_head_dim:
             q_li_pe, q_li_nope = torch.split(
                 q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
             )
@@ -545,6 +546,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
+        self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1
         self.speculative_config = vllm_config.speculative_config
@@ -926,7 +928,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         input_positions = common_attn_metadata.positions[:num_input_tokens].long()
         block_size = self.kernel_block_size
 
-        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope)
+        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope, use_rope=self.use_rope)
         cos = cos[:num_input_tokens]
         sin = sin[:num_input_tokens]
         cum_query_lens = common_attn_metadata.query_start_loc[1 : num_reqs + 1]

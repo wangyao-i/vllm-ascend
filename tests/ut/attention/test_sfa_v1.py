@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch.nn as nn
 from vllm.config import set_current_vllm_config
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -29,6 +30,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     PreprocessType,
     _int64_kv_slots,
+    _uses_kimi_k31_nope,
     custom_kv_rmsnorm_rope,
     turboquant_kv_rmsnorm_rope,
 )
@@ -749,6 +751,41 @@ class TestAscendSFAKPathFusion(TestBase):
             compute_topk=True,
         )
         self.assertEqual(wk_weights_proj.call_count, 3)
+
+
+def test_k31_nope_requires_both_model_identity_and_text_flag():
+    config = SimpleNamespace(hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace(mla_use_nope=True))
+    assert not _uses_kimi_k31_nope(config)
+    config.hf_config.model_type = "kimi_k31"
+    assert _uses_kimi_k31_nope(config)
+    config.hf_text_config.mla_use_nope = False
+    assert not _uses_kimi_k31_nope(config)
+
+
+def test_k31_zero_width_indexer_rope_skips_key_rotation():
+    for has_triton in (False, True):
+        with (
+            patch("vllm_ascend.attention.indexer.HAS_TRITON", has_triton),
+            patch("vllm_ascend.attention.indexer.rope_forward_triton_siso") as rope,
+            patch("vllm_ascend.attention.indexer.torch_npu.npu_rotary_mul", create=True) as rotary_mul,
+        ):
+            backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+            nn.Module.__init__(backend)
+            backend.head_dim = 8
+            backend.qk_rope_head_dim = 0
+            projected = torch.randn(4, 11)
+            backend.wk_weights_proj = MagicMock(return_value=(projected, None))
+            backend.k_norm = nn.LayerNorm(8)
+            backend.enable_sparse_li_c8 = False
+            backend.enable_sparse_li_c4 = False
+
+            keys, scales, weights = backend.forward_k(projected, None, None)
+
+            torch.testing.assert_close(keys[:, 0], backend.k_norm(projected[:, :8]))
+            torch.testing.assert_close(weights, projected[:, 8:])
+            assert scales is None
+            rope.assert_not_called()
+            rotary_mul.assert_not_called()
 
 
 class TestAscendSFAMetadata(TestBase):
@@ -1778,6 +1815,7 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
         impl.enable_sparse_sfa_turboquant = True
         impl.enable_sparse_sfa_c8 = False
+        impl.use_rope = True
         impl.kv_lora_rank = self.KV_LORA_RANK
         impl.qk_rope_head_dim = self.ROPE_HEAD_DIM
         impl.num_kv_heads = 1

@@ -1,0 +1,6 @@
+pr: 87
+entries:
+  - category: feature
+    text: Added Kimi K3.1 text generation on Ascend A6 with hybrid KDA and sparse attention layers.
+  - category: bugfix
+    text: Fixed Kimi K3 and K3.1 checkpoint loading by packing convolution weights after loading the source parameters.

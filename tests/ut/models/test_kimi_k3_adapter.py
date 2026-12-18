@@ -8,6 +8,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from torch import nn
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
@@ -21,8 +22,28 @@ from vllm_ascend.models.kimi_k3_dspark import (
     AscendK3DSparkForCausalLM,
     AscendK3DSparkModel,
 )
+from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31TextConfig
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import vllm_version_is
+
+
+def test_k31_routes_only_the_last_layer_to_dsa():
+    config = KimiK31TextConfig(
+        num_hidden_layers=4,
+        linear_attn_config={"kda_layers": [1, 2, 3], "full_attn_layers": [4]},
+        dsa_config={"dsa_layers": [4], "index_topk": 2048, "index_num_heads": 32, "index_head_dim": 128},
+    )
+    assert [config.is_dsa_layer(i) for i in range(4)] == [False, False, False, True]
+    assert config.index_rope_dim == 0
+
+
+@pytest.mark.parametrize("layer", [0, 5])
+def test_k31_rejects_out_of_range_dsa_layers(layer):
+    with pytest.raises(ValueError, match="one-based"):
+        KimiK31TextConfig(
+            num_hidden_layers=4,
+            dsa_config={"dsa_layers": [layer], "index_topk": 2048, "index_num_heads": 32, "index_head_dim": 128},
+        )
 
 
 def test_kimi_disabling_mlapo_refreshes_projection_nz_management():
@@ -374,6 +395,72 @@ def test_kimi_model_declares_fused_bfg_checkpoint_mapping():
         "f_a_proj",
         "g_proj",
     ]
+    assert AscendKimiLinearModel.packed_modules_mapping["wk_weights_proj"] == ["wk", "weights_proj"]
+
+
+def _add_dsa_parameter(layer, name, shape, dtype=torch.float32):
+    param = nn.Parameter(torch.full(shape, -1, dtype=dtype), requires_grad=False)
+    param.output_dim = 0
+    param.weight_loader = layer.weight_loader
+    layer.register_parameter(name, param)
+
+
+def test_dsa_indexer_weights_load_into_ascend_indexer_params():
+    model = AscendKimiLinearModel.__new__(AscendKimiLinearModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        is_moe=False,
+        dsa_config=SimpleNamespace(dsa_layers=[1], index_topk=8),
+        is_linear_attn=False,
+        linear_attn_config=None,
+        num_hidden_layers=1,
+        num_nextn_predict_layers=0,
+    )
+    model.n_redundant_experts = 0
+    layer = nn.Module()
+    layer.self_attn = nn.Module()
+    indexer = nn.Module()
+
+    merged = MergedColumnParallelLinear.__new__(MergedColumnParallelLinear)
+    nn.Module.__init__(merged)
+    merged.prefix = "layers.0.self_attn.indexer.wk_weights_proj"
+    merged.tp_rank = 0
+    merged.tp_size = 1
+    merged.output_sizes = [2, 3]
+    merged.padding_size = 0
+    merged.shard_ids = (0, 1)
+    merged.loaded_shard_ids = {}
+    _add_dsa_parameter(merged, "weight", (5, 4), torch.bfloat16)
+    indexer.wk_weights_proj = merged
+
+    plain_loader = lambda param, value, **kwargs: param.data.copy_(value)
+    wq_b = nn.Module()
+    wq_b.weight_loader = plain_loader
+    _add_dsa_parameter(wq_b, "weight", (4, 4), torch.bfloat16)
+    indexer.wq_b = wq_b
+    k_norm = nn.Module()
+    k_norm.weight_loader = plain_loader
+    _add_dsa_parameter(k_norm, "weight", (4,))
+    _add_dsa_parameter(k_norm, "bias", (4,))
+    indexer.k_norm = k_norm
+    layer.self_attn.indexer = indexer
+    model.layers = nn.ModuleList([layer])
+
+    weights = [
+        ("layers.0.self_attn.indexer.wk.weight", torch.full((2, 4), 1.0, dtype=torch.bfloat16)),
+        ("layers.0.self_attn.indexer.weights_proj.weight", torch.full((3, 4), 2.0, dtype=torch.bfloat16)),
+        ("layers.0.self_attn.indexer.wq_b.weight", torch.full((4, 4), 3.0, dtype=torch.bfloat16)),
+        ("layers.0.self_attn.indexer.k_norm.weight", torch.full((4,), 4.0)),
+        ("layers.0.self_attn.indexer.k_norm.bias", torch.full((4,), 5.0)),
+    ]
+    loaded = model.load_weights(iter(weights))
+
+    assert loaded == {name for name, _ in model.named_parameters()}
+    torch.testing.assert_close(indexer.wk_weights_proj.weight[:2].float(), torch.full((2, 4), 1.0))
+    torch.testing.assert_close(indexer.wk_weights_proj.weight[2:].float(), torch.full((3, 4), 2.0))
+    torch.testing.assert_close(indexer.wq_b.weight.float(), torch.full((4, 4), 3.0))
+    torch.testing.assert_close(indexer.k_norm.weight, torch.full((4,), 4.0))
+    torch.testing.assert_close(indexer.k_norm.bias, torch.full((4,), 5.0))
 
 
 def test_kimi_dense_mlp_gathers_and_scatters_sequence_shards(monkeypatch):

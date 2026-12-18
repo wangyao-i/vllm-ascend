@@ -42,6 +42,12 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
+from vllm_ascend.models.kimi_k3_paired_cache import (
+    paired_sfa_cache_config,
+    paired_sfa_cache_groups,
+    paired_sfa_max_memory,
+    paired_sfa_pool_bytes,
+)
 from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
@@ -482,11 +488,19 @@ def _ascend_annotate_eagle_groups(
         raise ValueError(f"Qwen4Exp MTP is enabled, but no KV cache group contains its draft layer(s) {draft_markers}.")
 
 
+def _is_kimi_k31(vllm_config: VllmConfig) -> bool:
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) == "kimi_k31"
+
+
 def _ascend_get_packed_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec] | None:
     """Preserve Ascend's DSV4 grouping on the live packed-group hook."""
+    if _is_kimi_k31(vllm_config):
+        return paired_sfa_cache_groups(vllm_config, kv_cache_spec)
     if is_deepseek_v41_cache(kv_cache_spec):
         grouped_specs = group_cache_specs(kv_cache_spec)
         groups = make_cache_groups(grouped_specs)
@@ -658,6 +672,8 @@ def _ascend_pool_bytes_per_block(  # type: ignore[misc]
     """
     if tq_cache.uses_turboquant_groups(kv_cache_groups):
         return tq_cache.pool_bytes_per_block(kv_cache_groups)
+    if _is_kimi_k31(vllm_config):
+        return paired_sfa_pool_bytes(kv_cache_groups)
     if is_deepseek_v41_cache(kv_cache_groups):
         return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
     if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
@@ -685,6 +701,8 @@ if vllm_version_is("0.32.0"):
         """Keep the pre-#51718 DSV4 admission formula for its shared tuples."""
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
             return tq_cache.max_memory_usage(vllm_config, kv_cache_groups)
+        if _is_kimi_k31(vllm_config):
+            return paired_sfa_max_memory(vllm_config, kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_max_memory_usage(vllm_config, kv_cache_groups)
         qwen_bytes = get_qwen4_exp_max_memory_usage(vllm_config, kv_cache_groups)
@@ -727,6 +745,8 @@ else:
             vllm_config, kv_cache_groups = args
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
             return tq_cache.max_memory_usage(vllm_config, kv_cache_groups)
+        if _is_kimi_k31(vllm_config):
+            return paired_sfa_max_memory(vllm_config, kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_max_memory_usage(vllm_config, kv_cache_groups)
         qwen_bytes = get_qwen4_exp_max_memory_usage(vllm_config, kv_cache_groups)
@@ -785,7 +805,9 @@ def _ascend_get_kv_cache_config_from_groups(
         if vllm_version_is("0.28.0")
         else get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
     )
-    if qwen_config is not None:
+    if _is_kimi_k31(vllm_config):
+        kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, available_memory)
+    elif qwen_config is not None:
         kv_cache_config = qwen_config
     elif is_deepseek_v41_cache(kv_cache_groups):
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, available_memory)
