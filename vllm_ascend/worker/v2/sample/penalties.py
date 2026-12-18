@@ -21,6 +21,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Fixed tile and packed-mask format; request/work counts remain runtime values.
@@ -218,14 +219,15 @@ def _bincount_kernel(
 @triton.jit
 def _pack_prompt_bin_mask_kernel(
     expanded_idx_mapping_ptr,
-    prompt_flag_words_ptr,
-    prompt_flag_words_stride,
+    prompt_flag_ptr,
+    prompt_flag_stride,
     prompt_bin_mask_ptr,
     prompt_bin_mask_stride,
     num_requests,
     num_word_blocks,
     num_words,
     WORDS_PER_BLOCK: tl.constexpr,
+    PACK_FROM_BYTES: tl.constexpr,
 ):
     pid = tl.program_id(0)
     programs = tl.num_programs(0)
@@ -240,19 +242,32 @@ def _pack_prompt_bin_mask_kernel(
         req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
         words = word_block_idx * WORDS_PER_BLOCK + tl.arange(0, WORDS_PER_BLOCK)
         word_mask = words < num_words
-        # Scratch is zero-padded to whole bitmap words. Every uint32 load
-        # is in bounds, including the last word's unused vocabulary bytes.
-        # Four 0/1 bytes a,b,c,d become a+2*b+4*c+8*d in the high byte
-        # of the uint32 product; its value is at most 15, with no carries.
-        groups = tl.arange(0, BITS_PER_WORD // FLAGS_PER_LOAD)
-        flag_words = prompt_flag_words_ptr + token_idx * prompt_flag_words_stride
-        flags = tl.load(
-            flag_words + words[:, None] * (BITS_PER_WORD // FLAGS_PER_LOAD) + groups[None, :],
-            mask=word_mask[:, None],
-            other=0,
-        ).to(tl.uint32)
-        nibbles = (flags * FLAG_PACK_MULTIPLIER) >> (BITS_PER_WORD - BITS_PER_WORD // FLAGS_PER_LOAD)
-        packed = tl.sum(nibbles << (groups[None, :] * FLAGS_PER_LOAD), axis=1).to(tl.int32)
+        if PACK_FROM_BYTES:
+            # A6 BiSheng cannot lower scalar right shifts in the nibble pack.
+            # Each scratch byte is 0 or 1, with the last word zero-padded. Sum
+            # disjoint bit masks in int32 to retain the signed high bit as well.
+            bits = tl.arange(0, BITS_PER_WORD)
+            row = prompt_flag_ptr + token_idx * prompt_flag_stride
+            flags = tl.load(
+                row + words[:, None] * BITS_PER_WORD + bits[None, :],
+                mask=word_mask[:, None],
+                other=0,
+            ).to(tl.int32)
+            packed = tl.sum(flags * (1 << bits)[None, :], axis=1)
+        else:
+            # Scratch is zero-padded to whole bitmap words. Every uint32 load
+            # is in bounds, including the last word's unused vocabulary bytes.
+            # Four 0/1 bytes a,b,c,d become a+2*b+4*c+8*d in the high byte
+            # of the uint32 product; its value is at most 15, with no carries.
+            groups = tl.arange(0, BITS_PER_WORD // FLAGS_PER_LOAD)
+            flag_words = prompt_flag_ptr + token_idx * prompt_flag_stride
+            flags = tl.load(
+                flag_words + words[:, None] * (BITS_PER_WORD // FLAGS_PER_LOAD) + groups[None, :],
+                mask=word_mask[:, None],
+                other=0,
+            ).to(tl.uint32)
+            nibbles = (flags * FLAG_PACK_MULTIPLIER) >> (BITS_PER_WORD - BITS_PER_WORD // FLAGS_PER_LOAD)
+            packed = tl.sum(nibbles << (groups[None, :] * FLAGS_PER_LOAD), axis=1).to(tl.int32)
         tl.store(prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + words, packed, mask=word_mask)
 
 
@@ -294,7 +309,8 @@ def bincount(
             num_token_blocks,
             BLOCK_SIZE=BLOCK_SIZE,
         )
-    prompt_flag_words = prompt_flag.view(torch.int32)
+    pack_from_bytes = get_current_hardware_profile().pack_prompt_mask_from_bytes
+    prompt_flag_words = prompt_flag if pack_from_bytes else prompt_flag.view(torch.int32)
     _pack_prompt_bin_mask_kernel[(min(vector_cores, num_requests * num_word_blocks),)](
         expanded_idx_mapping,
         prompt_flag_words,
@@ -305,4 +321,5 @@ def bincount(
         num_word_blocks,
         num_words,
         WORDS_PER_BLOCK=WORDS_PER_BLOCK,
+        PACK_FROM_BYTES=pack_from_bytes,
     )

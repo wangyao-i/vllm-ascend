@@ -111,7 +111,7 @@ class _RecordingStreamSwitch:
         self.trace.append(f"exit:{self.stream.name}")
 
 
-def test_kda_output_norm_uses_checkpoint_epsilon():
+def test_kda_init_preserves_checkpoint_epsilon_and_defers_conv_packing():
     def fake_upstream_init(attention, _config, _vllm_config, _prefix):
         nn.Module.__init__(attention)
         attention.recoverssm_records = None
@@ -137,6 +137,13 @@ def test_kda_output_norm_uses_checkpoint_epsilon():
         attention = AscendKimiK3DeltaAttention(config, vllm_config)
 
     assert attention.o_norm.eps == config.rms_norm_eps
+    assert _PACKED_CONV_WEIGHT_NAME not in dict(attention.named_parameters())
+    with torch.no_grad():
+        attention.conv1d.weight.fill_(1.5)
+    attention.conv1d.quant_method.process_weights_after_loading()
+    packed = attention.get_parameter(_PACKED_CONV_WEIGHT_NAME)
+    assert not packed.requires_grad
+    torch.testing.assert_close(packed, torch.full((4, 6), 1.5, dtype=torch.bfloat16))
 
 
 def test_prepare_beta_slices_and_applies_sigmoid_in_fp32():

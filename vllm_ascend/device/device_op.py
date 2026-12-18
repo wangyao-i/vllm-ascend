@@ -26,14 +26,13 @@ import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device import utils as device_utils
-from vllm_ascend.device.delivered_op import delivered_op_or_none
+from vllm_ascend.device.delivered_op import delivered_op, delivered_op_or_none
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
     get_current_hardware_profile,
 )
 from vllm_ascend.device.paged_mla_cache_read import try_load_strided_mla_cache
-from vllm_ascend.ops.lightning_indexer_v2 import lightning_indexer_v2, lightning_indexer_v2_metadata
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
@@ -641,6 +640,10 @@ class BaseDeviceAdaptor:
             )
         return topk_indices
 
+    @staticmethod
+    def _get_sparse_flash_attention_op():
+        return torch.ops._C_ascend.npu_sparse_flash_attention
+
     @classmethod
     def execute_sparse_flash_attention_process(
         cls,
@@ -703,7 +706,7 @@ class BaseDeviceAdaptor:
                 ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
                 if q_pe is not None:
                     q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
+            result = cls._get_sparse_flash_attention_op()(
                 query=ql_nope,
                 key=kv,
                 value=kv,
@@ -2212,8 +2215,8 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
     ``npu_scatter_nd_update_sk`` calls, which the A6 host stack rejects
     (``updates dtype DT_INT8``) and which would also leave the fp8 cache empty.
 
-    FP8 preparation delegates to A5; BF16 indexer uses the existing V2 binding
-    and sparse attention calls CANN 9.3 through the custom Torch binding.
+    FP8 preparation delegates to A5. The BF16 indexer and non-quantized
+    sparse attention use the operators delivered with CANN.
     MoE unpermute preserves the invalid routing indices used by CANN. Other
     operations retain the base behaviour, including the weight layouts validated
     with the A6 kernels.
@@ -2273,6 +2276,11 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         return delivered_op_or_none(name[4:] if name.startswith("npu_") else name)
 
     @staticmethod
+    def _get_sparse_flash_attention_op():
+        # A6 builds intentionally omit the custom SparseFlashAttentionVllm OPP.
+        return delivered_op("sparse_flash_attention")
+
+    @staticmethod
     def get_dsa_lightning_indexer_op():
         # A6 的 fp8 量化口径需要 ascend960dt 的 fp8 内核，只有交付包
         # npu_quant_lightning_indexer 提供；in-tree v2 在 A6 上只编了 INT8(arch22)。
@@ -2305,6 +2313,8 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         enable_sparse_li_c8,
         enable_sparse_li_c4,
         use_torch_npu_lightning_indexer,
+        *,
+        topk: int = 2048,
     ):
         """A6: the c8 indexer must use the DELIVERED npu_ops_transformer op.
 
@@ -2337,7 +2347,7 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
                 num_heads_q=query.shape[1],
                 num_heads_k=key.shape[2],
                 head_dim=query.shape[-1],
-                topk=2048,
+                topk=topk,
                 cu_seqlens_q=cu_seqlens_q,
                 seqused_k=lengths,
                 batch_size=lengths.numel(),
@@ -2346,15 +2356,15 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
                 **layout,
             )
             call_kwargs = dict(
-                topk=2048,
+                topk=topk,
                 cu_seqlens_q=cu_seqlens_q,
                 seqused_k=lengths,
                 block_table=attn_metadata.block_table,
                 max_seqlen_q=-1,
                 **layout,
             )
-            metadata = lightning_indexer_v2_metadata(**meta_kwargs)
-            indices, _ = lightning_indexer_v2(
+            metadata = delivered_op("lightning_indexer_metadata")(**meta_kwargs)
+            indices, _ = delivered_op("lightning_indexer")(
                 query,
                 key,
                 weights,
@@ -2378,6 +2388,7 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
                 enable_sparse_li_c8,
                 enable_sparse_li_c4,
                 use_torch_npu_lightning_indexer,
+                topk=topk,
             )
 
         key = kv_cache[indexer_k_cache_idx]
@@ -2405,7 +2416,7 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
             num_heads_q=query.shape[1],
             num_heads_k=1,
             head_dim=query.shape[-1],
-            topk=2048,
+            topk=topk,
             quant_mode=1,
             cu_seqlens_q=cu_seqlens_q,
             seqused_k=seqused_k,
@@ -2423,7 +2434,7 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
             weights=weights.to(torch.float32),
             query_dequant_scale=query_scale,
             key_dequant_scale=key_scale,
-            topk=2048,
+            topk=topk,
             quant_mode=1,
             cu_seqlens_q=cu_seqlens_q,
             seqused_k=seqused_k,

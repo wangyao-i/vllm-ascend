@@ -382,21 +382,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # the production checkpoint). Preserve the checkpoint contract used
         # by the validated v0.26 implementation.
         self.o_norm.eps = config.rms_norm_eps
-        # vLLM keeps the checkpoint-compatible FP32 [3C, 1, W] weight, while
-        # fla_npu causal_conv1d consumes an activation-dtype [W, 3C]
-        # tensor. Materialize that kernel layout once after weight loading.
-        self.register_parameter(
-            _PACKED_CONV_WEIGHT_NAME,
-            nn.Parameter(
-                torch.empty(
-                    self.conv_size,
-                    3 * self.local_projection_size,
-                    dtype=self.model_config.dtype,
-                    device=self.conv1d.weight.device,
-                ),
-                requires_grad=False,
-            ),
-        )
+        # ascend_conv1d_weight is derived from the loaded conv weight and is
+        # registered at pack time (see _pack_conv_weights), not here: vLLM's
+        # track_weights_loading check runs before process_weights_after_loading
+        # and would report the not-yet-fed parameter as missing from the
+        # checkpoint.
         original_process_weights = self.conv1d.quant_method.process_weights_after_loading
 
         @wraps(original_process_weights)
@@ -761,6 +751,23 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     def _pack_conv_weights(self) -> None:
         if self.conv1d.weight.is_meta:
             return
+        # The checkpoint keeps the FP32 [3C, 1, W] conv weight, while fla_npu
+        # causal_conv1d consumes an activation-dtype [W, 3C] kernel tensor.
+        # Register it here, at first pack (post-load), so the strict
+        # track_weights_loading checkpoint check never sees it.
+        if _PACKED_CONV_WEIGHT_NAME not in self._parameters:
+            self.register_parameter(
+                _PACKED_CONV_WEIGHT_NAME,
+                nn.Parameter(
+                    torch.empty(
+                        self.conv_size,
+                        3 * self.local_projection_size,
+                        dtype=self.model_config.dtype,
+                        device=self.conv1d.weight.device,
+                    ),
+                    requires_grad=False,
+                ),
+            )
         packed_param = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
         packed_weight = (
             self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2))

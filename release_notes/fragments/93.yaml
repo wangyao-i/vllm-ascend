@@ -1,0 +1,7 @@
+pr: 93
+entries:
+  - category: bugfix
+    text: >-
+      Fixed startup and first-request failures when serving Kimi K3.1 in BF16
+      on Ascend A6. Users building from source should update the Catlass
+      submodule and rebuild vLLM Ascend.
