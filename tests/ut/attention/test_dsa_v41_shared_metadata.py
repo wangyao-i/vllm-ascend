@@ -14,14 +14,13 @@ from tests.ut.attention.test_dsa_v41_cp import builders as pcp_builders
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 builders = pcp_builders
 
 
 def _smla_output() -> torch.Tensor:
-    """The published SMLA buffer is sized from the profile, so fake that size."""
-    return torch.zeros(get_current_hardware_profile().smla_metadata_size, dtype=torch.int32)
+    """The published SMLA buffer uses the fixed 1024-int32 metadata layout."""
+    return torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
 
 
 class TestRoleMetadata:
@@ -162,6 +161,9 @@ class TestSharedPCPMetadata:
         metadata = []
         for group, owner in enumerate(owners):
             owner._supports_device_ops = True
+            # This UT pins the in-tree metadata path; packed metadata is
+            # covered by the PCP packed tests.
+            owner._uses_a5_packed_cache = False
             replay_start = torch.zeros_like(batch.local.seq_lens)
             if group:
                 query_lens = batch.local.query_start_loc[1:] - batch.local.query_start_loc[:-1]
@@ -490,37 +492,6 @@ def _qli_request():
         max_cache_seq_len=8,
         compress_ratio=1,
     )
-
-
-def test_delivered_qli_metadata_sizes_the_published_buffer(monkeypatch):
-    """A6's delivered metadata op decides its own length; the buffer follows."""
-    text_config = SimpleNamespace(index_topk=4, index_n_heads=2, index_head_dim=8)
-    builder = _qli_builder(text_config)
-    request = _qli_request()
-    delivered = torch.arange(1288, dtype=torch.int32)
-    calls: dict[str, Any] = {}
-
-    def metadata_op(**kwargs):
-        calls.update(kwargs)
-        return delivered
-
-    monkeypatch.setattr(
-        dsa_v41.DeviceOperator, "get_dsa_lightning_indexer_op", staticmethod(lambda: object()), raising=False
-    )
-    monkeypatch.setattr(
-        dsa_v41.DeviceOperator, "get_dsa_lightning_indexer_metadata_op", staticmethod(metadata_op), raising=False
-    )
-    monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsa_indexer_quant_mode", staticmethod(lambda: 1), raising=False)
-    common = SimpleNamespace(query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32), max_query_len=1)
-
-    dsa_v41.AscendDSAV41IndexerMetadataBuilder._build_qli_metadata(builder, common, request)
-
-    assert request.qli_metadata is builder._qli_metadata
-    assert request.qli_metadata.numel() == delivered.numel()
-    torch.testing.assert_close(request.qli_metadata, delivered)
-    assert calls["cmp_ratio"] == 1
-    assert calls["quant_mode"] == 1
-    assert calls["topk"] == 4
 
 
 def test_in_tree_qli_metadata_keeps_the_graph_buffer(monkeypatch):

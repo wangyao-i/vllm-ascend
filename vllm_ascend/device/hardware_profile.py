@@ -278,9 +278,10 @@ class HardwareProfile:
     # query length to work around native operator numerical failures. None
     # retains native dispatch; this is a stack workaround, not a silicon limit.
     gdn_fixed_spec_recurrent_fallback_min_query_len: int | None = None
-    # Number of int32 elements the packaged SparseFlashMla metadata operator
-    # accepts. The value is fixed by the delivered operator ABI, not the model.
-    smla_metadata_size: int = 1024
+    # Quant mode of the packaged mixed-quant SparseFlashMla reader over the
+    # packed V4.1 cache. The cache layout is shared; each generation's
+    # operators interpret the same rows with their own mode.
+    smla_quant_mode: int = 1
     # Switch for routing the DeepSeek-V4.1 mHC pre-mix through the delivered
     # ``mhc_pre_sinkhorn`` operator: 1 keeps the in-tree ``npu_hc_pre_v3`` call,
     # any larger value takes the delivered path (which pads the mixed projection
@@ -381,12 +382,6 @@ _A5_CAPABILITIES = frozenset(
 # A6-ADAPT: no compiled extension on A6
 _A6_UNSUPPORTED_CAPABILITIES = frozenset(
     {
-        # A6 does not register the A5 packed-cache ops (DeviceOperator base
-        # returns None), and the packed write path needs SCATTER_ND_CACHE_STORE
-        # which A6 also lacks. Leaking this capability built uint8 A5-layout
-        # caches on A6 that the non-packed execution path (npu_sparse_flash_mla
-        # wants bf16/fp8) rejected.
-        HardwareCapability.DSV41_PACKED_CACHE,
         # bishengir cannot select a vector intrinsic for the Engram gate kernel
         # on A6, so the gate keeps the documented PyTorch fallback there.
         HardwareCapability.ENGRAM_TRITON_GATE,
@@ -563,12 +558,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             ),
         ),
         # Ascend960 (A6): silicon is close to A5. Reuse A5's validated
-        # capability set minus ATB and the A5-only packed cache contracts.
+        # capability set minus ATB and the remaining A6-specific exclusions.
         AscendDeviceType.A6: HardwareProfile(
             _device_type=AscendDeviceType.A6,
-            # CANN 9.3's packaged SparseFlashMla metadata rejects the 1024-int32
-            # buffer the 9.2 operator accepts.
-            smla_metadata_size=2048,
+            # The A6 arch92 operators read the shared packed V4.1 pages in
+            # mode 4, whereas A5 reads them in mode 1.
+            smla_quant_mode=4,
             # A6 runs hc_pre through the delivered ``mhc_pre_sinkhorn`` operator,
             # whose accepted widths are narrow: the model's native 5120 and the
             # padded 8192 fail with EZ1008, 7168 runs. Only the "enabled" meaning

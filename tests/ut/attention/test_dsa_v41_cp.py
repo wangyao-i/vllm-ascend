@@ -642,7 +642,7 @@ class TestPCPMetadata:
                 calls.append(kwargs["cu_seqlens_q"].clone())
                 return torch.ones(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
 
-            owner._device_backend = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=metadata)
+            owner._device_backend = SimpleNamespace(build_smla_metadata=metadata)
         address = swa_builder._a5_smla_metadata.data_ptr()
         for scenario in ("prefill", "dummy", "decode", "mixed", "empty", "prefill"):
             batch = _batch(2, rank, scenario)

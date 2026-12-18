@@ -14,7 +14,6 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    indexer_fp8_cache_contract,
     make_folded_index_cache_spec,
     make_index_cache_spec,
     uses_a5_packed_cache,
@@ -67,15 +66,6 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
-        # The index cache plane and this write path share one contract; the spec
-        # asks the same function, so the two can never pick different layouts.
-        # A5 (non-A6) packed backends own the whole indexer contract and return
-        # before this flag matters. The A6 backend only takes over the attention
-        # planes, so the fp8 contract must still follow the cache spec here;
-        # otherwise the query/key get int8-quantised while the delivered QLI
-        # enforces the fp8 signature (EZ1009).
-        _a5_indexer = self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False)
-        self.fp8_cache = indexer_fp8_cache_contract() and not _a5_indexer
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -155,17 +145,10 @@ class DeepseekV41Indexer(nn.Module):
                 scales,
             )
             return
-        if self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False):
+        if self.packed_cache_ops is not None:
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             if self.k_cache_folded is not None:
                 fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache[0], slots)
-            return
-        if self.fp8_cache:
-            # Matches the E4M3 key plane and FP32 descale the FP8 QLI kernel
-            # reads; the cache spec in ``make_index_cache_spec`` sets both.
-            quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.float8_e4m3fn)
-            scatter_cache_sk(k_cache, slots, quantized)
-            scatter_cache_sk(scale_cache, slots, scale.unsqueeze(-1).to(torch.float32))
             return
         quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
         scatter_cache_sk(k_cache, slots, quantized)
@@ -229,12 +212,8 @@ class DeepseekV41Indexer(nn.Module):
 
         if _hif4():
             return indexer_c4.quantize(query)
-        if self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False):
+        if self.packed_cache_ops is not None:
             return quantize_mxfp4_indexer(query)
-        if self.fp8_cache:
-            # Same FP8 query quantisation the index cache and QLI kernel use;
-            # the INT8 Triton kernel would produce a layout it cannot read.
-            return DeviceOperator.indexer_quantize_query(query)
         return quantize_indexer_query(query)
 
     def select_projected(
@@ -289,7 +268,7 @@ class DeepseekV41Indexer(nn.Module):
                 candidates = torch.full(candidate_shape, -1, dtype=torch.int32, device=query.device)
             return selected, candidates
 
-        if self.packed_cache_ops is not None and not getattr(self.packed_cache_ops, "IS_A6_FP8", False):
+        if self.packed_cache_ops is not None:
             return self.packed_cache_ops.run_a5_indexer(
                 query,
                 weights,
@@ -327,33 +306,6 @@ class DeepseekV41Indexer(nn.Module):
         )
         op_metadata = source_metadata.qli_metadata
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
-        delivered_indexer = DeviceOperator.get_dsa_lightning_indexer_op()
-        if delivered_indexer is not None:
-            # The delivered kernel is the only FP8 quant-lightning-indexer
-            # build on this stack; it takes the cache planes and their descales
-            # directly and has no candidate-block semantics, which
-            # ``build_layer_plan`` already accounts for.
-            selected, _ = delivered_indexer(
-                query=quantized_query,
-                key=source_cache[0],
-                weights=DeviceOperator.prepare_dsa_indexer_weights(weights),
-                query_dequant_scale=DeviceOperator.prepare_dsa_indexer_query_scale(query_scale),
-                key_dequant_scale=DeviceOperator.prepare_dsa_indexer_key_scale(source_cache[1]),
-                topk=topk,
-                quant_mode=DeviceOperator.get_dsa_indexer_quant_mode(),
-                block_table=source_metadata.block_table,
-                metadata=op_metadata,
-                return_value=0,
-                **common,
-            )
-            selected = prepare_indexer_indices(
-                selected.squeeze(1),
-                positions,
-                self.compress_ratio,
-                indices_output=indices_output,
-                lengths_output=topk_lengths,
-            )
-            return selected, candidates
 
         weights = weights.to(torch.float16)
         key, key_scale = source_cache

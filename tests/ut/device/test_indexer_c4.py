@@ -214,6 +214,10 @@ def test_scale_views_pair_the_mx_bytes_and_pass_hifloat4_through(monkeypatch: Mo
 
     assert torch.equal(indexer_c4.scale_view_for_op(indexer_c4.scale_view_for_cache(pairs)), pairs)
 
+    e8m0 = indexer_c4.scale_view_for_op(indexer_c4.scale_view_for_cache(pairs), indexer_c4.MXFP4_QUANT_MODE)
+    assert e8m0.dtype == torch.float8_e8m0fnu
+    assert torch.equal(e8m0.view(torch.uint8), pairs)
+
     monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda: True)
     scales = torch.zeros(2, 1, 2, dtype=torch.float32)
     assert indexer_c4.scale_view_for_cache(scales) is scales

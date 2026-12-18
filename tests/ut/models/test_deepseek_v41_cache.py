@@ -46,6 +46,7 @@ from vllm_ascend.core.kv_cache_interface import (
     declared_kwarg,
     get_storage_block_size,
 )
+from vllm_ascend.device import indexer_c4
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v41 import cache_config as v41_cache_config
@@ -701,51 +702,25 @@ def test_compression_slot_mapping():
     assert torch.equal(compressed_slot_mapping(slots, 1), slots)
 
 
-def test_scatter_cache_sk_uses_the_stride_aware_writer_without_the_sk_kernel(monkeypatch):
-    """A stack without the SK kernel keeps the packed page stride."""
-    calls = []
-    monkeypatch.setattr(dsa_v41, "_sk_cache_store_supported", lambda: False)
-    monkeypatch.setattr(dsa_v41, "write_dsa_cache", lambda cache, updates, slots: calls.append((cache, updates, slots)))
-
-    backing = torch.zeros(3 * 128, dtype=torch.float32)
-    cache = torch.as_strided(backing, size=(3, 4, 1, 2), stride=(32, 2, 2, 1))
-    values = torch.tensor([[9.0, 9.0], [7.0, 8.0]])
-    indices = torch.tensor([[-1, -1], [1, 3]], dtype=torch.int32)
-
-    scatter_cache_sk(cache, indices, values)
-
-    stored, updates, slots = calls[0]
-    # The 4-D plane is what carries the page stride; squeezing it here would
-    # make the writer address the wrong rows.
-    assert stored.shape == (3, 4, 1, 2)
-    assert stored.stride() == (32, 2, 2, 1)
-    torch.testing.assert_close(updates, values)
-    torch.testing.assert_close(slots, indices)
-
-
 @pytest.mark.parametrize(
-    "device_type,contract,dtype,scale_dtype",
+    "device_type,dtype,scale_dtype",
     [
-        (AscendDeviceType.A6, True, torch.float8_e4m3fn, torch.float32),
-        (AscendDeviceType.A3, False, torch.int8, torch.float16),
-        (AscendDeviceType.A2, False, torch.int8, torch.float16),
-        # The packed A5 ABI has its own layout and keeps the contract off.
-        (AscendDeviceType.A5, False, torch.uint8, torch.uint8),
+        (AscendDeviceType.A3, torch.int8, torch.float16),
+        (AscendDeviceType.A2, torch.int8, torch.float16),
+        # The packed ABI has its own layout.
+        (AscendDeviceType.A5, torch.uint8, torch.uint8),
+        (AscendDeviceType.A6, torch.uint8, torch.uint8),
     ],
 )
-def test_index_cache_layout_follows_one_contract(monkeypatch, device_type, contract, dtype, scale_dtype):
-    """The cache plane and the indexer write path must make the same choice.
-
-    Both ask ``indexer_fp8_cache_contract``; a divergence would convert values
-    numerically instead of copying bytes and only show up as accuracy drift.
-    """
+def test_index_cache_layout_follows_the_packed_abi(monkeypatch, device_type, dtype, scale_dtype):
+    """The packed ABI owns its index-cache layout; other stacks use INT8."""
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda: False)
     monkeypatch.setattr(
         v41_cache_config,
         "get_current_hardware_profile",
         lambda: get_hardware_profile(device_type),
     )
 
-    assert v41_cache_config.indexer_fp8_cache_contract() is contract
     spec = v41_cache_config.make_index_cache_spec(block_size=128, head_size=128, compress_ratio=2)
     assert spec.dtype is dtype
     assert spec.scale_dtype is scale_dtype
@@ -1068,9 +1043,9 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
 
         return build
 
-    # The published SMLA buffer follows the profile (2048 on A6) while the in-tree
-    # QLI metadata keeps its fixed 1024-int32 layout.
-    smla = Mock(side_effect=native_metadata(dsa_v41.get_current_hardware_profile().smla_metadata_size))
+    # The SMLA metadata operator and the in-tree QLI metadata both use the
+    # fixed 1024-int32 layout.
+    smla = Mock(side_effect=native_metadata(dsa_v41.V41_METADATA_BUFFER_SIZE))
     qli = Mock(side_effect=native_metadata(dsa_v41.V41_METADATA_BUFFER_SIZE))
     monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", qli, raising=False)
@@ -1078,6 +1053,9 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
         for builder in group_builders:
             # Only native operator dispatch is mocked; all coordinates use CPU torch.
             builder._supports_device_ops = builder._cache_kind != "compressor_state"
+            # This UT pins the in-tree metadata path; the packed metadata paths
+            # are covered by test_dsa_v41 and test_dsa_v41_cp.
+            builder._uses_a5_packed_cache = False
             builder._device_metadata_enabled = deferred
 
     def build_batch(lengths, block_offset=0, idle=False):

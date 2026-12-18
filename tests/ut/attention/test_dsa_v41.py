@@ -11,6 +11,8 @@ import torch
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, DeepseekV41PreparedIndexer
+from vllm_ascend.device import indexer_c4
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41 import mixed_quant_attention as a5_indexer
 
 TOKENS, TOPK = 4, 512
@@ -321,6 +323,8 @@ def test_compressor_input_ready_before_query_quantization(monkeypatch, ratio, c2
 
 
 def test_a5_indexer_uses_prequantized_query(monkeypatch):
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda: False)
+    monkeypatch.setattr(DeviceOperator, "get_dsa_indexer_compute_quant_mode", staticmethod(lambda: 1))
     monkeypatch.setattr(a5_indexer, "wait_for_device_metadata", lambda *args: None)
     monkeypatch.setattr(
         a5_indexer,
@@ -348,3 +352,64 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
     )
     assert result[0] is quantized
     assert result[1].shape == (2, 1, 2, 2)
+    assert result[1].dtype == torch.uint8
+
+
+def test_a6_indexer_passes_mxfp4_mode_and_e8m0_scales(monkeypatch):
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda: False)
+    monkeypatch.setattr(DeviceOperator, "get_dsa_indexer_compute_quant_mode", staticmethod(lambda: 5))
+    monkeypatch.setattr(a5_indexer, "wait_for_device_metadata", lambda *args: None)
+    monkeypatch.setattr(
+        a5_indexer,
+        "quantize_mxfp4_indexer",
+        lambda query: pytest.fail("query must not be quantized twice"),
+    )
+    metadata = object()
+    source_metadata = SimpleNamespace(
+        qli_metadata=metadata,
+        query_start_loc=torch.zeros(1),
+        cache_seq_lens=torch.zeros(1),
+        cmp_residual=None,
+        block_table=torch.zeros(1),
+    )
+    quantized = torch.zeros(2, 1, 64, dtype=torch.uint8)
+    query_scale = torch.zeros(2, 1, 4, dtype=torch.uint8)
+    k_scale = torch.zeros(2, 1, 4, dtype=torch.uint8)
+    captured = {}
+
+    def fake_quant_lightning_indexer(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return (torch.zeros(2, 1, 8, dtype=torch.int32), None, None, None)
+
+    selected = torch.zeros(2, 8, dtype=torch.int32)
+    monkeypatch.setattr(a5_indexer.ops, "quant_lightning_indexer", fake_quant_lightning_indexer)
+    monkeypatch.setattr(a5_indexer, "prepare_indexer_indices", lambda *args, **kwargs: selected)
+
+    result = a5_indexer._qli(
+        torch.zeros(2, 1, 128),
+        torch.ones(2, 1),
+        torch.arange(2),
+        (torch.zeros(2, 1, 64, dtype=torch.uint8), k_scale),
+        source_metadata,
+        topk=8,
+        compress_ratio=1,
+        is_candidate_source=False,
+        candidate_topk_blocks=-1,
+        candidate_block_size=-1,
+        candidates=None,
+        candidate_lengths=None,
+        topk_lengths=None,
+        indices_output=None,
+        quantized_query=quantized,
+        query_scale=query_scale,
+    )
+
+    args = captured["args"]
+    assert result[0] is selected
+    assert args[0] is quantized
+    assert args[3].dtype == args[4].dtype == torch.float8_e8m0fnu
+    assert args[3].shape == (2, 1, 2, 2)
+    assert args[4].shape == (2, 1, 2, 2)
+    assert args[6] == 5
+    assert captured["kwargs"]["metadata"] is metadata

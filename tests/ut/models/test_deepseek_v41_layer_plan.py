@@ -35,6 +35,17 @@ def text_config() -> DeepseekV41Config:
     )
 
 
+@pytest.fixture(autouse=True)
+def in_tree_candidate_filter(monkeypatch):
+    """Pin the layer-plan tests to the in-tree candidate policy.
+
+    The A6 delivered-QLI policy is covered by the dedicated test below.
+    """
+    from vllm_ascend.models.deepseek_v41 import model as model_mod
+
+    monkeypatch.setattr(model_mod.DeviceOperator, "supports_dsa_candidate_filter", lambda: True)
+
+
 def test_builds_expected_source_groups(text_config: DeepseekV41Config):
     topology = build_layer_plan(text_config)
 
@@ -67,6 +78,17 @@ def test_source_roles_and_engram_slots(text_config: DeepseekV41Config):
     assert topology.layer(1).engram_slot == 0
     assert topology.layer(14).engram_slot == 1
     assert topology.layer(0).kv_source_layer is None
+
+
+def test_a6_disables_candidate_filter(text_config: DeepseekV41Config, monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import model as model_mod
+
+    monkeypatch.setattr(model_mod.DeviceOperator, "supports_dsa_candidate_filter", lambda: False)
+
+    topology = build_layer_plan(text_config)
+
+    assert topology.candidate_source_layer_id == -1
+    assert all(not role.is_candidate_source and not role.uses_candidate_filter for role in topology.layers)
 
 
 def test_shared_state_resets_sparse_attention_metadata():
