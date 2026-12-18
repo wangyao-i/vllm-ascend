@@ -110,9 +110,7 @@ def test_a6_adaptor_and_capabilities():
     assert not profile.supports(device_op.HardwareCapability.SPLIT_QKV_RMSNORM_MROPE)
 
 
-def test_a6_fp8_indexer_keeps_delivered_operator(monkeypatch):
-    monkeypatch.delenv("A6_IN_TREE_INDEXER", raising=False)
-    monkeypatch.delenv("A6_QLI_DBG", raising=False)
+def test_a6_fp8_indexer_keeps_delivered_operator():
     query = torch.zeros(3, 32, 128, dtype=torch.float8_e4m3fn)
     key = torch.zeros(2, 128, 1, 128, dtype=torch.float8_e4m3fn)
     query_scale = torch.ones(3, 32)

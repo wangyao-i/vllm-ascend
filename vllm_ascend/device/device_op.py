@@ -2205,15 +2205,11 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         kernel for the delivered ``npu_quant_lightning_indexer``
         (aclnnQuantLightningIndexerV2).  Route it through the delivered op.
 
-        ``A6_IN_TREE_INDEXER=1`` restores the old PTA path for A/B comparison.
-
         Shape rules come from the delivered tiling (CheckScaleShape):
         ``key_dequant_scale.shape == key.shape[:-1]``; ``weights`` must be 2-D;
         ``layout_key`` accepts PA_BSND/PA_BBND (both map to PA_BSND); TND query
         needs ``cu_seqlens_q`` (b+1 cumulative).
         """
-        import os as _os
-
         if enable_sparse_li_c4:
             from vllm_ascend.device import indexer_c4
 
@@ -2274,23 +2270,6 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
             )
             return indices
 
-        if _os.environ.get("A6_IN_TREE_INDEXER") == "1":
-            return A5DeviceAdaptor.indexer_select_post_process(
-                q_li,
-                q_li_scale,
-                q_li_shape_ori,
-                weights,
-                kv_cache,
-                indexer_k_cache_idx,
-                indexer_scale_cache_idx,
-                attn_metadata,
-                actual_seq_lengths_query,
-                actual_seq_lengths_key,
-                enable_sparse_li_c8,
-                enable_sparse_li_c4,
-                use_torch_npu_lightning_indexer,
-            )
-
         key = kv_cache[indexer_k_cache_idx]
         key_scale = kv_cache[indexer_scale_cache_idx]
         if key_scale.dim() == key.dim():
@@ -2299,18 +2278,6 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         query_scale = q_li_scale.view(q_li_shape_ori[:-1])
         cu_seqlens_q = F.pad(actual_seq_lengths_query, (1, 0), value=0)
         seqused_k = actual_seq_lengths_key
-
-        if _os.environ.get("A6_QLI_DBG") == "1":
-            import sys as _s
-
-            print(
-                f"[A6QLI] q={tuple(query.shape)} {query.dtype} k={tuple(key.shape)} {key.dtype} "
-                f"qs={tuple(query_scale.shape)} {query_scale.dtype} "
-                f"ks={tuple(key_scale.shape)} {key_scale.dtype} w={tuple(weights.shape)} "
-                f"seqused_k={tuple(seqused_k.shape)} bt={tuple(attn_metadata.block_table.shape)}",
-                file=_s.stderr,
-                flush=True,
-            )
 
         metadata = A6DeviceAdaptor.get_dsa_lightning_indexer_metadata_op(
             num_heads_q=query.shape[1],

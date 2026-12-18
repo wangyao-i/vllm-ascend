@@ -136,7 +136,7 @@ __aicore__ inline void CompressorKernelFullLoad<COMP>::Init(
         __gm__ uint8_t *workspace)
 {
     if ASCEND_IS_AIV {
-        constInfo.aiCoreIdx = GetBlockIdx() / 2;
+        constInfo.aiCoreIdx = GetBlockIdx() / AIV_PER_AIC;
     } else {
         constInfo.aiCoreIdx = GetBlockIdx();
     }

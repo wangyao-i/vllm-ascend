@@ -1045,7 +1045,7 @@ __aicore__ inline void CompressorBlockVector<COMP>::DealVec1BaseBlock(const Vec1
 template <typename COMP>
 __aicore__ inline void CompressorBlockVector<COMP>::CalcGroupInfo(const Vec1RunInfo &info, Vec1SplitInfo &splitInfo)
 {
-    uint32_t aiCoreNum = constInfo_.usedCoreNum * 2;
+    uint32_t aiCoreNum = constInfo_.usedCoreNum * AIV_PER_AIC;
     splitInfo.dBaseSize = constInfo_.headDim / min(FloorPow2(aiCoreNum), CeilPow2(CeilDivT(aiCoreNum, info.dealTcNum)));
     if (constInfo_.kBaseNum > 1) {
         splitInfo.dBaseSize = max(splitInfo.dBaseSize, FP32_REPEAT_ELEMENT_NUM);
@@ -1204,7 +1204,7 @@ __aicore__ inline Vec2SplitInfo CompressorBlockVector<COMP>::SplitCoreV2(const V
     Vec2SplitInfo splitInfo;
 
     uint32_t blockIdx = GetBlockIdx();
-    uint32_t aiCoreNum = constInfo_.usedCoreNum * 2;
+    uint32_t aiCoreNum = constInfo_.usedCoreNum * AIV_PER_AIC;
 
     if (blockIdx < (info.dealScSize % aiCoreNum)) {
         splitInfo.dealScNum = info.dealScSize / aiCoreNum + 1;
