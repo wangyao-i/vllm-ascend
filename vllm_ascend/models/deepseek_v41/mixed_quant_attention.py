@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mixed-quant cache and attention ABI selected by the A5 device adaptor."""
+"""Mixed-quant cache and attention ABI shared by the A5 and A6 device adaptors."""
 
 from __future__ import annotations
 
@@ -23,10 +23,10 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_dev
 
 
 def _index_quant_mode() -> int:
-    """Quantization mode the delivered QLI/QSLI expects for this cache plane."""
-    from vllm_ascend.device import indexer_c4
+    """Quantization mode passed to the packaged QLI/QSLI compute operator."""
+    from vllm_ascend.device.device_op import DeviceOperator
 
-    return indexer_c4.quant_mode() if indexer_c4.hif4_enabled() else 1
+    return DeviceOperator.get_dsa_indexer_compute_quant_mode()
 
 
 def _common(query, weights, source_cache, source_metadata, compress_ratio, quantized_query, query_scale):
@@ -37,18 +37,25 @@ def _common(query, weights, source_cache, source_metadata, compress_ratio, quant
     from vllm_ascend.device import indexer_c4
 
     hif4 = indexer_c4.hif4_enabled()
+    compute_quant_mode = _index_quant_mode()
     if quantized_query is None:
         if hif4:
             quantized_query, query_scale = indexer_c4.quantize(query)
         else:
             quantized_query, query_scale = quantize_mxfp4_indexer(query)
     query_start_loc = source_metadata.query_start_loc
+    if hif4:
+        query_dequant_scale = query_scale.contiguous()
+        key_dequant_scale = indexer_c4.scale_view_for_op(source_cache[1], compute_quant_mode)
+    else:
+        query_dequant_scale = indexer_c4.scale_view_for_op(query_scale, compute_quant_mode).contiguous()
+        key_dequant_scale = indexer_c4.scale_view_for_op(source_cache[1], compute_quant_mode)
     return (
         quantized_query,
-        query_scale.contiguous() if hif4 else query_scale.unflatten(-1, (2, 2)).contiguous(),
+        query_dequant_scale,
         weights.float().contiguous(),
         source_cache[0],
-        indexer_c4.scale_view_for_op(source_cache[1]) if hif4 else source_cache[1].unflatten(-1, (2, 2)),
+        key_dequant_scale,
         dict(
             cu_seqlens_q=query_start_loc,
             seqused_k=source_metadata.cache_seq_lens,
@@ -259,7 +266,9 @@ def run_a5_indexer(
 
 
 def build_smla_metadata(length_rows: torch.Tensor, cu_seqlens_q: torch.Tensor) -> torch.Tensor:
-    """Build the fixed A5 mixed-quant SMLA launch metadata."""
+    """Build the fixed shared mixed-quant SMLA launch metadata."""
+    from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+
     return ops.mixed_quant_sparse_flash_mla_metadata(
         length_rows,
         length_rows,
@@ -267,7 +276,7 @@ def build_smla_metadata(length_rows: torch.Tensor, cu_seqlens_q: torch.Tensor) -
         num_heads_q=64,
         num_heads_kv=1,
         head_dim=512,
-        quant_mode=1,
+        quant_mode=get_current_hardware_profile().smla_quant_mode,
         layout_q="TND",
         layout_kv="PA_BBND",
         has_ori_kv=True,
@@ -308,6 +317,8 @@ def qsmla(
         cmp_lengths = None
     task_metadata = metadata.swa.smla_metadata
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
+    from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+
     output, _ = ops.mixed_quant_sparse_flash_mla(
         q,
         ori_kv=ori_kv,
@@ -323,7 +334,7 @@ def qsmla(
         cmp_topk_length=cmp_lengths if has_cmp else None,
         sinks=sinks.detach().float().contiguous(),
         metadata=task_metadata,
-        quant_mode=1,
+        quant_mode=get_current_hardware_profile().smla_quant_mode,
         softmax_scale=softmax_scale,
         layout_q="TND",
         layout_kv="PA_BBND",
@@ -371,10 +382,6 @@ def write_index_cache(
 class MixedQuantPackedCacheOps:
     """Packed mixed-quant cache ABI selected by the hardware adaptor."""
 
-    #: Quant mode of the index cache plane. ``attention/dsa_v41.py`` reads it as
-    #: well: the delivered QLI v2 pair tiles its metadata for the operand format,
-    #: so the metadata build and the compute call have to agree on it.
-    index_quant_mode = staticmethod(_index_quant_mode)
     build_packed_cache_slot_mapping = staticmethod(build_packed_cache_slot_mapping)
     build_window_indices = staticmethod(build_window_indices_triton)
     build_smla_metadata = staticmethod(build_smla_metadata)

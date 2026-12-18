@@ -529,11 +529,10 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
     index_topk = int(config.index_topk)
 
     # The two-level candidate TopK (block candidates, then positions inside
-    # them) exists only in the in-tree QLI operator whose folded index cache it
-    # reads. A stack that runs the delivered QLI operator has no candidate
-    # semantics, so every layer falls back to the plain mode-3 TopK over the
-    # whole compressed cache.
-    candidate_enabled = DeviceOperator.get_dsa_lightning_indexer_op() is None
+    # them) needs the folded index cache and an indexer operator that consumes
+    # it. The profile decides that contract; a stack without it falls back to
+    # the plain mode-3 TopK over the whole compressed cache.
+    candidate_enabled = DeviceOperator.supports_dsa_candidate_filter()
     if not candidate_enabled:
         candidate_source = -1
 

@@ -4,7 +4,13 @@ from unittest import mock
 import pytest
 import torch
 
-from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.device import indexer_c4
+from vllm_ascend.device.device_op import (
+    A5DeviceAdaptor,
+    A6DeviceAdaptor,
+    Ascend310PDeviceAdaptor,
+    BaseDeviceAdaptor,
+)
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -30,6 +36,23 @@ def test_moe_routing_passes_logical_dtype_only_for_packed_fp4(storage_dtype, use
         assert op.call_args.kwargs["x_dtype"] is fp4
     else:
         assert "x_dtype" not in op.call_args.kwargs
+
+
+def test_a6_mxfp4_compute_uses_a5_metadata_quant_mode(monkeypatch):
+    monkeypatch.setattr(indexer_c4, "enabled", lambda: True)
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda: False)
+    monkeypatch.setattr(indexer_c4, "quant_mode", lambda: 5)
+
+    assert A5DeviceAdaptor.get_dsa_indexer_quant_mode() == 5
+    assert A6DeviceAdaptor.get_dsa_indexer_quant_mode() == 5
+    assert A5DeviceAdaptor.get_dsa_indexer_compute_quant_mode() == 1
+    assert A6DeviceAdaptor.get_dsa_indexer_compute_quant_mode() == 5
+
+
+def test_a6_disables_dsa_candidate_filter():
+    assert BaseDeviceAdaptor.supports_dsa_candidate_filter()
+    assert A5DeviceAdaptor.supports_dsa_candidate_filter()
+    assert not A6DeviceAdaptor.supports_dsa_candidate_filter()
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -89,6 +112,7 @@ def test_deepseek_v41_backend_is_device_routed():
     assert BaseDeviceAdaptor.get_dsv41_packed_cache_ops() is None
     with mock.patch.dict("sys.modules", {"vllm_ascend.vllm_ascend_C": mock.Mock()}):
         assert A5DeviceAdaptor.get_dsv41_packed_cache_ops().__name__ == "MixedQuantPackedCacheOps"
+        assert A6DeviceAdaptor.get_dsv41_packed_cache_ops() is A5DeviceAdaptor.get_dsv41_packed_cache_ops()
 
 
 @pytest.mark.parametrize("adaptor", [BaseDeviceAdaptor, A5DeviceAdaptor])

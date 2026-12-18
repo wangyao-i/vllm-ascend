@@ -69,28 +69,25 @@ def test_a6_enables_fused_qkv_rmsnorm_mrope():
     assert get_hardware_profile(AscendDeviceType.A6).supports(HardwareCapability.SPLIT_QKV_RMSNORM_MROPE)
 
 
-def test_a6_runs_the_standard_cache_abi():
+def test_a6_runs_the_packed_cache_abi():
     a6 = get_hardware_profile(AscendDeviceType.A6)
     a5 = get_hardware_profile(AscendDeviceType.A5)
 
-    # A6 registers neither the A5 packed-cache operators nor the SK cache-store
-    # kernel, so DeepSeek-V4.1 keeps the standard cache layout there.
-    assert not a6.supports(HardwareCapability.DSV41_PACKED_CACHE)
-    assert not a6.supports(HardwareCapability.SCATTER_ND_CACHE_STORE)
+    # A6 runs the same A5 packed-cache ABI.
+    assert a6.supports(HardwareCapability.DSV41_PACKED_CACHE)
     assert a5.supports(HardwareCapability.DSV41_PACKED_CACHE)
-    assert a5.supports(HardwareCapability.SCATTER_ND_CACHE_STORE)
 
 
-def test_a6_metadata_and_hc_pre_abi():
+def test_a6_hc_pre_and_smla_quant_abi():
     a6 = get_hardware_profile(AscendDeviceType.A6)
     a5 = get_hardware_profile(AscendDeviceType.A5)
 
-    # CANN 9.3's packaged SparseFlashMla metadata takes 2048 int32 elements, and
-    # the A6 HcPre build only returns on a 4096-column multiple.
-    assert a6.smla_metadata_size == 2048
+    # The A6 HcPre build only returns on a 4096-column multiple.
     assert a6.hc_pre_width_alignment == 4096
-    assert a5.smla_metadata_size == 1024
+    # The same packed pages are mode 4 on A6's arch92 operators, mode 1 on A5.
+    assert a6.smla_quant_mode == 4
     assert a5.hc_pre_width_alignment == 1
+    assert a5.smla_quant_mode == 1
 
 
 def test_a6_replaces_the_triton_engram_gate():
@@ -192,10 +189,12 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DISABLE_OP_EARLY_START,
             HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
             HardwareCapability.DSV4_COMPRESSED_CACHE,
+            HardwareCapability.DSV41_PACKED_CACHE,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
             HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
             HardwareCapability.ENGRAM_MXFP8,
             HardwareCapability.ENGRAM_UNROTATED_GATE,
+            HardwareCapability.FLA_GDN_PREFILL,
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,

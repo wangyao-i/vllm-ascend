@@ -187,11 +187,20 @@ def scale_view_for_cache(scales: torch.Tensor) -> torch.Tensor:
     return scales.reshape(*scales.shape[:-2], scales.shape[-2] * scales.shape[-1])
 
 
-def scale_view_for_op(cache_scales: torch.Tensor) -> torch.Tensor:
-    """Inverse of :func:`scale_view_for_cache` for the MX cache; HiFloat4 is a pass-through."""
+def scale_view_for_op(cache_scales: torch.Tensor, quant_mode: int | None = None) -> torch.Tensor:
+    """Inverse of :func:`scale_view_for_cache` for the MX cache; HiFloat4 is a pass-through.
+
+    MXFP4 caches store one raw byte per scale. The mode-5 operator ABI types
+    those bytes as E8M0, so callers that feed the operator directly request
+    that view with ``quant_mode``; legacy mode-1 callers keep the raw uint8
+    view.
+    """
     if cache_format() == "hif4":
         return cache_scales
-    return cache_scales.reshape(*cache_scales.shape[:-1], cache_scales.shape[-1] // 2, 2)
+    paired = cache_scales.reshape(*cache_scales.shape[:-1], cache_scales.shape[-1] // 2, 2)
+    if quant_mode == MXFP4_QUANT_MODE:
+        return paired.view(torch.float8_e8m0fnu)
+    return paired
 
 
 def _scatter(rows: torch.Tensor, slot_mapping: torch.Tensor, flat: torch.Tensor) -> None:
