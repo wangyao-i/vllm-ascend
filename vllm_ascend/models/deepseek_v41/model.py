@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import typing
+import weakref
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ import regex as re
 import torch
 import vllm.envs as envs
 from torch import nn
+from torch.nn import functional as F
 from transformers import PretrainedConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.compilation.decorators import support_torch_compile
@@ -87,6 +89,7 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
+from vllm_ascend.device import dsa_cann_ops
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -572,6 +575,10 @@ def init_attention_projections(self, config, quant_config, prefix, reduce_result
         prefix=f"{prefix}.wo_a",
         return_bias=False,
     )
+    # Every DSA o_proj path consumes wo_a.weight directly via
+    # npu_transpose_batchmatmul / npu_transpose_quant_batchmatmul,
+    # so the weight must remain ND.
+    self.wo_a.skip_weight_nz_conversion = True
     self.wo_b = RowParallelLinear(
         self.n_groups * config.o_lora_rank,
         self.dim,
@@ -721,6 +728,15 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
     candidate_block_size = int(config.candidate_block_size)
     index_topk = int(config.index_topk)
 
+    # The two-level candidate TopK (block candidates, then positions inside
+    # them) exists only in the in-tree QLI operator whose folded index cache it
+    # reads. A stack that runs the delivered QLI operator has no candidate
+    # semantics, so every layer falls back to the plain mode-3 TopK over the
+    # whole compressed cache.
+    candidate_enabled = DeviceOperator.get_dsa_lightning_indexer_op() is None
+    if not candidate_enabled:
+        candidate_source = -1
+
     ratios = ratios[:num_layers]
     if len(ratios) != num_layers:
         raise ValueError("DeepSeek V4.1 compression ratios must cover every decoder layer.")
@@ -741,11 +757,13 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
                 index_source_layer=index_source,
                 is_kv_source=layer_idx in kv_sources,
                 is_index_source=layer_idx in index_sources,
-                is_candidate_source=layer_idx == candidate_source,
+                is_candidate_source=candidate_enabled and layer_idx == candidate_source,
                 # Consumer layers inherit the selection policy of their index
                 # source.  For example, layer 26 reuses layer 24 TopK, and that
                 # TopK was computed inside layer 20's candidate blocks.
-                uses_candidate_filter=index_source is not None and index_source > candidate_source,
+                uses_candidate_filter=(
+                    candidate_enabled and index_source is not None and index_source > candidate_source
+                ),
                 engram_slot=engram_slots.get(layer_idx),
             )
         )
@@ -1165,6 +1183,20 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
     return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
 
 
+def _hc_pre_pad_scale(dim: int, pad: int) -> float:
+    """Scale that undoes the padded hc_pre ``rstd`` inflation.
+
+    The kernel's inv-RMS divides the squared sum by the flattened width it is
+    handed, so folding ``pad`` zero columns leaves the sum untouched but widens
+    the mean, and ``rstd`` comes out sqrt((dim + pad) / dim) too large. The
+    pre/post/comb logits are ``(hc_fn @ x) * rstd``, so folding this reciprocal
+    into ``hc_fn`` restores them; ``base``, ``scale`` and ``pre_mix`` are additive
+    and stay unscaled. ``y`` is the premix kernels' ``sum(hc) pre_mix * x``, which
+    never multiplies by ``rstd``, so it must not be scaled.
+    """
+    return (dim / (dim + pad)) ** 0.5
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
@@ -1231,6 +1263,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
+        profile = get_current_hardware_profile()
+        self._use_delivered_hc_pre = profile.supports(HardwareCapability.MHC_PRE_DELIVERED)
+        self._use_pta_hc_post = profile.supports(HardwareCapability.MHC_POST_PTA)
+        if self._use_delivered_hc_pre:
+            dsa_cann_ops.warmup_cann_ops()
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
@@ -1273,7 +1310,127 @@ class DeepseekV41DecoderLayer(nn.Module):
     def hc_collapse(x, pre_mix):
         return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
 
+    # Set by ``__init__`` from the hardware profile's MHC_PRE_DELIVERED
+    # capability; profiles without it keep the in-tree ``npu_hc_pre_v3`` call.
+    _use_delivered_hc_pre: bool = False
+    _use_pta_hc_post: bool = False
+    # ``id(hc_fn)`` -> [weakref to that tensor, padded buffer, source data_ptr].
+    # The buffer is allocated once per (weight, dim, pad) and refilled in place:
+    # its address is an input of a captured full graph, so dropping the entry
+    # would free memory that a replay still reads (or force a recapture).
+    _hc_fn_pad_cache: dict[tuple[int, int, int], list] | None = None
+
+    def _pad_hc_fn(self, hc_fn, dim, pad):
+        rows = hc_fn.shape[0]
+        # ``detach`` keeps the padded copy out of the autograd graph, so it never
+        # pins the weight it was derived from.
+        padded = F.pad(hc_fn.detach().view(rows, self.hc_mult, dim), (0, pad))
+        # The kernel's inv-RMS divides the squared sum by ``hc_mult * d`` with ``d``
+        # taken from the *padded* width, so padding widens the mean and makes
+        # ``rstd`` sqrt((dim + pad) / dim) too large. The pre/post/comb logits are
+        # ``(hc_fn @ x) * rstd``, so folding the reciprocal into the padded weight
+        # restores them; ``base``, ``scale`` and ``pre_mix`` are additive and must
+        # stay unscaled. ``y`` never multiplies by ``rstd`` (see below).
+        padded = padded * _hc_pre_pad_scale(dim, pad)
+        return padded.reshape(rows, self.hc_mult * (dim + pad))
+
+    def _padded_hc_fn(self, hc_fn, dim, pad):
+        """Return ``hc_fn`` with every ``dim``-wide branch block zero-padded."""
+        cache = self._hc_fn_pad_cache
+        if cache is None:
+            cache = self._hc_fn_pad_cache = {}
+        key = (id(hc_fn), dim, pad)
+        entry = cache.get(key)
+        # Identity, ``_version`` and ``data_ptr`` all survive an in-place reload,
+        # so a hit proves nothing about the values; ``reset_hc_pre_cache`` is what
+        # refreshes them. The address check only catches a storage swap.
+        if entry is not None and entry[0]() is hc_fn and entry[2] == hc_fn.data_ptr():
+            return entry[1]
+        if entry is not None and entry[0]() is hc_fn:
+            entry[1].copy_(self._pad_hc_fn(hc_fn, dim, pad))
+            entry[2] = hc_fn.data_ptr()
+            return entry[1]
+        # Drop entries whose source tensor is gone so a long-lived process that
+        # swaps weights cannot accumulate padded copies.
+        dead = [stale for stale, (source, _, _) in cache.items() if source() is None]
+        for stale in dead:
+            del cache[stale]
+        buffer = self._pad_hc_fn(hc_fn, dim, pad)
+        cache[key] = [weakref.ref(hc_fn), buffer, hc_fn.data_ptr()]
+        return buffer
+
+    def reset_hc_pre_cache(self) -> None:
+        """Refill padded weight snapshots in place after their weights changed.
+
+        Loaders write ``param.data.copy_(...)`` and sleep/wake restores write
+        ``get_parameter(name).copy_(...)``; both keep the Parameter object, its
+        ``_version`` and its ``data_ptr``, so nothing inside the cache can notice.
+        The buffers are refilled instead of dropped because their addresses are
+        inputs of the captured full graph and a replay reads memory, not Python.
+        """
+        cache = self._hc_fn_pad_cache
+        if not cache:
+            return
+        for key, entry in list(cache.items()):
+            source = entry[0]()
+            if source is None:
+                del cache[key]
+                continue
+            _, dim, pad = key
+            entry[1].copy_(self._pad_hc_fn(source, dim, pad))
+            entry[2] = source.data_ptr()
+
+    # A6 cannot run the in-tree operator: on this CANN the packaged build answers
+    # ``aclnnHcPre ... not in libopapi.so``, and its premix branch never produced a
+    # usable ``rstd`` on a 1:1 part (``pre`` stayed at ``sigmoid(base)`` while ``y``
+    # was already correct). The delivered package's ``mhc_pre_sinkhorn`` runs the
+    # same aclnn kernels V4 already uses on A6, but the widths it accepts are narrow:
+    # 7168 runs, while the model's native 5120 and the padded 8192 both fail with
+    # ``EZ1008`` (4096 has not been measured). It also rejects ``pre_mix``
+    # (``EZ1001``: premix is A2/A3 only) and fewer than 20 Sinkhorn rounds.
+    _HC_PRE_DELIVERED_WIDTHS = (4096, 7168)
+
+    def _hc_pre_delivered(self, x, hc_fn, hc_scale, hc_base, pre_mix):
+        n = self.hc_mult
+        dim = x.shape[-1]
+        target = next((width for width in self._HC_PRE_DELIVERED_WIDTHS if width >= dim), None)
+        if target is None:
+            raise RuntimeError(
+                f"mhc_pre_sinkhorn does not support hc width {dim}; supported widths are "
+                f"{self._HC_PRE_DELIVERED_WIDTHS}"
+            )
+        pad = target - dim
+        x_pad = F.pad(x, (0, pad)) if pad else x
+        # The operator takes its RMS over the width it is handed, so the padded
+        # width widens the denominator; the folded weight carries the reciprocal
+        # (measured: ``pre`` 5.2e-06 off the reference with the fold, 4.9e-03 without).
+        weight = self._padded_hc_fn(hc_fn, dim, pad) if pad else hc_fn
+        # The operator rejects ``numIters`` below 20; V4.1's checkpoint asks for 20 as
+        # well, so this is the model's own value with the operator's floor applied.
+        iters = max(int(self.hc_sinkhorn_iters), 20)
+        y_out, post, comb, pre = dsa_cann_ops.mhc_pre_sinkhorn(
+            x_pad,
+            weight,
+            hc_scale,
+            hc_base,
+            hc_mult=n,
+            sinkhorn_iters=iters,
+            hc_eps=self.hc_eps,
+            norm_eps=self.norm_eps,
+            out_flag=True,
+        )
+        if pre_mix is None:
+            y = y_out[..., :dim] if pad else y_out
+        else:
+            # The operator collapses with its own ``pre``, but V4.1 collapses with the
+            # layer-to-layer ``pre_mix`` handoff, so ``y`` is built here: ``hc_mult``
+            # weighted adds, no matmul, and the padded columns only ever add zeros.
+            y = self.hc_collapse(x, pre_mix)
+        return y, post, comb, pre
+
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
+        if self._use_delivered_hc_pre:
+            return self._hc_pre_delivered(x, hc_fn, hc_scale, hc_base, pre_mix)
         return torch.ops._C_ascend.npu_hc_pre_v3(
             x,
             hc_fn,
@@ -1287,6 +1444,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
 
     def hc_post(self, x, residual, post, comb):
+        if self._use_pta_hc_post:
+            return dsa_cann_ops.mhc_post_npu(residual, comb, x, post)
         return torch.ops._C_ascend.npu_hc_post(
             x.unsqueeze(0),
             residual.unsqueeze(0),
@@ -2835,6 +2994,25 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             marker in name for marker in cls._DEFERRED_WEIGHT_MARKERS
         )
 
+    def reset_weight_dependent_caches(self) -> None:
+        """Invalidate state derived from weight values rather than identity.
+
+        Every supported reload path writes into the existing Parameter storage
+        (``param.data.copy_`` while loading, ``get_parameter(name).copy_`` on
+        sleep/wake, and the RL weight-transfer engine), so caches keyed on tensor
+        identity stay valid while their contents go stale.
+        """
+        for module in self.modules():
+            reset = getattr(module, "reset_hc_pre_cache", None)
+            if reset is not None:
+                reset()
+            # Attention impls are plain objects attached to the attention
+            # module, so the module walk does not reach them.
+            impl = getattr(module, "impl", None)
+            reset = getattr(impl, "reset_weight_dependent_caches", None)
+            if reset is not None:
+                reset()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if not self.model.has_engram:
             return self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
@@ -3141,6 +3319,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             from vllm_ascend.models.deepseek_v41.input_projections import prepare_flashmla_input_projections
 
             prepare_flashmla_input_projections(self.model.layers)
+        self.reset_weight_dependent_caches()
         return loaded_params
 
     @property

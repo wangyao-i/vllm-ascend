@@ -24,7 +24,9 @@ namespace HcPreNs
     constexpr static uint32_t FINAL_ACCUMULATION = 3;
     constexpr static uint32_t NON_FINAL_ACCUMULATION = 2;
     // constexpr static int32_t C0_SIZE = AscendC::AuxGetC0Size<float>();
-    constexpr static bool splitM_ = true;
+    // fixpipe's dual-dst split delivery (DUAL_DST_SPLIT_M) only applies to a
+    // 1 cube : 2 vector ratio; A6 is 1:1 and must deliver the full block.
+    // This is no longer hardcoded to true; see HcPreCubeCompute::Init().
     constexpr static uint64_t SPLIT_M_ALIGN = 2;
     static constexpr uint64_t L1_ALLOC_SIZE = 512 * 1024;
     static constexpr uint64_t L1_BUF_NUM = 2;
@@ -34,6 +36,7 @@ namespace HcPreNs
     class HcPreCubeCompute
     {
     public:
+        bool splitM_ = true;
         uint64_t m_{0};
         uint64_t n_{0};
         uint64_t k_{0};
@@ -63,8 +66,14 @@ namespace HcPreNs
             return bL1BufferID_;
         }
 
-        __aicore__ inline void Init()
+        // No default: the cube:vector ratio comes from tiling, and a default of 2
+        // would silently restore the A5 layout on a 1:1 part.
+        __aicore__ inline void Init(int64_t aivPerAic)
         {
+            // Only a 1:2 part splits M in half across two AIVs; a 1:1 part gives
+            // the whole block to its single AIV. GetSubBlockNum() is always 1 on
+            // the AIC, so the ratio must come from tiling.
+            splitM_ = aivPerAic > 1;
             // L0 空间的分配
             uint32_t aL0OneBuffer = 256 * 32;
             uint32_t bL0OneBuffer = 256 * 32;

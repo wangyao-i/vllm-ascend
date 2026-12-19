@@ -3190,6 +3190,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_fused_quant_lightning_indexer_manage", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_quant_lightning_indexer_manage);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6 no longer builds the custom SFA kernel (csrc/build_aclnn.sh); Python
+    // dispatches to the CANN delivered op. Other SOCs keep this registration.
     ops.def(
         "npu_sparse_flash_attention(Tensor query, Tensor key, Tensor value,"
         "                           Tensor sparse_indices, float scale_value, *,"
@@ -3202,6 +3205,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                           bool return_softmax_lse=False) -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
     );
     ops.impl("npu_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_sparse_flash_attention);
+#endif
 
     ops.def(
         "npu_generic_block_sparse_attention_metadata(Tensor sparse_block_idx, Tensor sparse_block_count, "
@@ -3225,6 +3229,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_quant_sparse_lightning_indexer_metadata", torch::kPrivateUse1,
              &vllm_ascend::npu_quant_sparse_lightning_indexer_metadata_npu);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: QLI v2 custom op is not built (csrc/build_aclnn.sh); served by CANN delivered op.
     ops.def(
         "npu_quant_lightning_indexer_v2_metadata(int num_heads_q, int num_heads_k, int head_dim, int topk, "
         "int quant_mode, *, Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, "
@@ -3235,6 +3241,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_quant_lightning_indexer_v2_metadata", torch::kPrivateUse1,
              &vllm_ascend::npu_quant_lightning_indexer_v2_metadata_npu);
+#endif
     ops.def(
         "npu_quant_lightning_indexer_local_candidates(Tensor query, Tensor key, Tensor weights, "
         "Tensor query_dequant_scale, Tensor key_dequant_scale, Tensor cu_seqlens_q, Tensor seqused_k, "
@@ -3271,7 +3278,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int batch_size=0, int max_seqlen_q=0, int max_seqlen_ori_kv=0, int max_seqlen_cmp_kv=0, "
         "int ori_topk=0, int cmp_topk=0, int cmp_ratio=0, int ori_mask_mode=0, int cmp_mask_mode=0, "
         "int ori_win_left=-1, int ori_win_right=-1, str layout_q='BSND', str layout_kv='BSND', "
-        "bool has_ori_kv=True, bool has_cmp_kv=True) -> Tensor"
+        "bool has_ori_kv=True, bool has_cmp_kv=True, int metadata_size=-1) -> Tensor"
     );
     ops.impl("npu_sparse_flash_mla_metadata", torch::kPrivateUse1,
              &vllm_ascend::npu_sparse_flash_mla_metadata);
@@ -3295,6 +3302,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "float scale, Tensor? actual_seq_lengths_kv=None) -> Tensor");
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_hy4_kv_quant_sparse_flash_attention);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: QSFA custom op is not built (csrc/build_aclnn.sh); served by CANN delivered op.
     ops.def(
         "npu_kv_quant_sparse_flash_attention_vllm(Tensor query, Tensor key, Tensor value,"
         "                                    Tensor sparse_indices, float scale_value, *,"
@@ -3318,6 +3327,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
+#endif
 
     // Callers consume out and expert_token_nums directly. Register only the writes for AOTAutograd.
     ops.def(
@@ -3328,6 +3338,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("dispatch_ffn_combine", torch::kPrivateUse1, &vllm_ascend::dispatch_ffn_combine);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: add_rms_norm_bias custom op is not built (csrc/build_aclnn.sh); A6 uses PTA.
     ops.def(
         "npu_add_rms_norm_bias(Tensor x1, "
                             "Tensor x2, "
@@ -3337,6 +3349,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "-> (Tensor y ,Tensor rstd, Tensor x)"
         );
     ops.impl("npu_add_rms_norm_bias", torch::kPrivateUse1, &vllm_ascend::npu_add_rms_norm_bias);
+#endif
 
     ops.def(
         "npu_rms_norm_cast(Tensor x, Tensor gamma, float epsilon=1e-6)"
@@ -3391,6 +3404,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         );
     ops.impl("moe_gating_top_k_hash", torch::kPrivateUse1,&vllm_ascend::moe_gating_top_k_hash);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: the compressor kernel is not built (csrc/build_aclnn.sh); A6 uses the
+    // CANN delivered npu_compressor. compressor_metadata/_out stay registered.
     ops.def(
         "compressor("
             "Tensor x, Tensor wkv, Tensor wgate, "
@@ -3403,6 +3419,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         ") -> Tensor"
         );
     ops.impl("compressor", torch::kPrivateUse1, &vllm_ascend::compressor);
+#endif
 
     ops.def(
         "compressor_metadata("
@@ -3424,6 +3441,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         );
     ops.impl("compressor_metadata_out", torch::kPrivateUse1, &vllm_ascend::compressor_metadata_out);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: QLI v2 custom op is not built (csrc/build_aclnn.sh); served by CANN delivered op.
     ops.def(
         "npu_quant_lightning_indexer_v2("
             "Tensor query, Tensor key, Tensor weights, "
@@ -3446,6 +3465,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         );
     ops.impl("npu_quant_lightning_indexer_v2", torch::kPrivateUse1,
              &vllm_ascend::npu_quant_lightning_indexer_v2_compat_npu);
+#endif
 
     ops.def(
         "npu_sparse_attn_sharedkv("
@@ -3533,12 +3553,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         );
     ops.impl("npu_hc_pre_v3", torch::kPrivateUse1, &vllm_ascend::npu_hc_pre_v3_npu);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: inplace_partial_rotary_mul custom op is not built (csrc/build_aclnn.sh);
+    // served by CANN delivered op.
     ops.def(
         "inplace_partial_rotary_mul("
             "Tensor(a!) x, Tensor r1, Tensor r2, str rotary_mode, int[] partial_slice, bool negate_sin=False"
         ") -> ()"
     );
     ops.impl("inplace_partial_rotary_mul", torch::kPrivateUse1, &vllm_ascend::inplace_partial_rotary_mul_npu);
+#endif
 
     ops.def(
         "npu_rms_norm_dynamic_quant("
@@ -3551,6 +3575,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         );
     ops.impl("npu_rms_norm_dynamic_quant", torch::kPrivateUse1, &vllm_ascend::npu_rms_norm_dynamic_quant_npu);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: kv_compress_epilog_v2 custom op is not built (csrc/build_aclnn.sh);
+    // served by CANN delivered op.
     ops.def(
         "kv_compress_epilog_v2(Tensor(a!) cache, Tensor x, Tensor slot_mapping, *, "
         "int quant_group_size=32, str quant_mode='mxfp8_bf16', "
@@ -3558,6 +3585,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("kv_compress_epilog_v2", torch::kPrivateUse1,
              &vllm_ascend::kv_compress_v2::KvCompressEpilogV2Npu);
+#endif
 
     ops.def(
         "npu_kv_quant_sparse_attn_sharedkv("
@@ -3592,6 +3620,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_kv_quant_sparse_attn_sharedkv", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_attn_sharedkv_npu);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: kv_quant_sparse_attn_sharedkv_metadata custom op is not built
+    // (csrc/build_aclnn.sh); served by CANN delivered op.
     ops.def(
         "npu_kv_quant_sparse_attn_sharedkv_metadata("
             "int num_heads_q, "
@@ -3624,6 +3655,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_attn_sharedkv_metadata", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_attn_sharedkv_metadata_npu);
+#endif
 
     ops.def(
         "npu_swiglu_group_quant(Tensor x, Tensor? topk_weight, Tensor? group_index, "

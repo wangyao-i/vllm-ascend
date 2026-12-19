@@ -42,7 +42,10 @@ public:
         uint64_t curVectorBlockIdx = GetBlockIdx();
         uint64_t curCubeBlockIdx = curVectorBlockIdx;
         if ASCEND_IS_AIV {
-            curCubeBlockIdx = curCubeBlockIdx / CV_RATIO;
+            // AIVs per cube: 910B=2, 960DT=1. The AIV blockIdx is expanded by
+            // this ratio, so dividing by the runtime ratio yields the paired
+            // cube slot (hardcoding 2 would hit the wrong slot on A6).
+            curCubeBlockIdx = curCubeBlockIdx / static_cast<uint64_t>(GetSubBlockNum());
         }
 
         xCastFp32BufSize_ = tilingData->mL1Size *
@@ -77,8 +80,11 @@ public:
     {
         uint64_t curBlockIdx = GetBlockIdx();
         curVectorBlockIdx = curBlockIdx;
+        // AIVs per AIC: 910B (48/24)=2, 960DT (64/64)=1. Use the runtime ratio
+        // instead of hardcoding 2 (which would cover only half the (m,k) blocks on A6).
+        uint64_t subBlockNum = static_cast<uint64_t>(GetSubBlockNum());
         if ASCEND_IS_AIV {
-            curBlockIdx = curBlockIdx / NUM_TWO;
+            curBlockIdx = curBlockIdx / subBlockNum;
         }
         uint64_t mBlkDimIdx = curBlockIdx / tilingData->cubeBlockDimK;
         uint64_t kBlkDimIdx = curBlockIdx % tilingData->cubeBlockDimK;
@@ -153,9 +159,10 @@ public:
                 CrossCoreWaitFlag(SYNC_AIC_TO_AIV_FLAG);
                 // vec.compute();
                 int64_t mVectorOffset = mGmOffset;
-                int64_t mVectorLength = (realMSize + 1) / NUM_TWO;
-                if ((curVectorBlockIdx % NUM_TWO) == 1) {
-                    mVectorOffset = mGmOffset + (realMSize + 1) / NUM_TWO;
+                int64_t mSubBlockNum = static_cast<int64_t>(GetSubBlockNum());
+                int64_t mVectorLength = (realMSize + mSubBlockNum - 1) / mSubBlockNum;
+                if (mSubBlockNum > 1 && (curVectorBlockIdx % static_cast<uint64_t>(mSubBlockNum)) == 1) {
+                    mVectorOffset = mGmOffset + mVectorLength;
                     mVectorLength = realMSize - mVectorLength;
                 }
                 int64_t curUbLoops = (mVectorLength + tilingData->stage1MFactor - 1) / tilingData->stage1MFactor;

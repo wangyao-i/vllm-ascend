@@ -32,6 +32,7 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed
+import torch.nn as nn
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
@@ -415,6 +416,13 @@ class NPUWorker(GPUWorker):
 
         return apply_process_metrics_level(level)
 
+    @staticmethod
+    def _reset_weight_dependent_caches(model: nn.Module) -> None:
+        """Drop per-layer caches derived from weight values after an in-place reload."""
+        reset = getattr(model, "reset_weight_dependent_caches", None)
+        if reset is not None:
+            reset()
+
     def sleep(self, level: int = 1) -> None:
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
@@ -487,6 +495,8 @@ class NPUWorker(GPUWorker):
         if wake_weights:
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
+        if wake_weights:
+            self._reset_weight_dependent_caches(self.model_runner.model)
         wake_kv = tags is None or "kv_cache" in tags
         clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
         if clear_null_block and not wake_weights:
@@ -558,9 +568,16 @@ class NPUWorker(GPUWorker):
                     module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
 
+    def update_weights(self, update_info: dict) -> None:
+        super().update_weights(update_info)
+        self._reset_weight_dependent_caches(self.model_runner.model)
+
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
         self._refresh_after_weight_update()
+        # Layerwise postprocessing is the last write to the weights, so the
+        # value-derived caches are refreshed after it, not only per chunk.
+        self._reset_weight_dependent_caches(self.model_runner.model)
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -624,6 +641,13 @@ class NPUWorker(GPUWorker):
             return self.cache_config.resolved_gpu_memory_utilization
         return utilization
 
+    def _configure_op_early_start(self) -> None:
+        enabled = get_ascend_config().enable_op_early_start
+        if enabled is None and get_current_hardware_profile().supports(HardwareCapability.DISABLE_OP_EARLY_START):
+            enabled = False
+        if enabled is not None:
+            torch.npu.set_op_early_start(int(enabled))
+
     def _init_device(self):
         # vLLM v0.24.0 (PR #45026) removed automatic per-process device
         # isolation for DP workers. Mirror gpu_worker.py::init_device:
@@ -676,6 +700,7 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
+        self._configure_op_early_start()
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on

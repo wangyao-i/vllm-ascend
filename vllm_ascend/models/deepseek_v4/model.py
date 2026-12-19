@@ -93,6 +93,8 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.device import dsa_cann_ops
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.custom_layer import AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -554,6 +556,10 @@ class DeepseekV4Attention(nn.Module):
             prefix=f"{prefix}.wo_a",
             return_bias=False,
         )
+        # Every DSA o_proj path consumes wo_a.weight directly via
+        # npu_transpose_batchmatmul / npu_transpose_quant_batchmatmul,
+        # so the weight must remain ND.
+        self.wo_a.skip_weight_nz_conversion = True
         self.wo_b = RowParallelLinear(
             self.n_groups * config.o_lora_rank,
             self.dim,
@@ -691,6 +697,8 @@ class DeepseekV4Attention(nn.Module):
 
 
 class DeepseekV4DecoderLayer(nn.Module):
+    _use_delivered_hc_pre: bool = False
+    _use_pta_hc_post: bool = False
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -761,6 +769,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
+        profile = get_current_hardware_profile()
+        self._use_delivered_hc_pre = profile.supports(HardwareCapability.MHC_PRE_DELIVERED)
+        self._use_pta_hc_post = profile.supports(HardwareCapability.MHC_POST_PTA)
+        if self._use_delivered_hc_pre:
+            dsa_cann_ops.warmup_cann_ops()
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
@@ -771,16 +784,29 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
     def hc_pre(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        y = torch.ops._C_ascend.npu_hc_pre_v2(
-            x, hc_fn, hc_scale, hc_base, self.hc_mult, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps
+        if not self._use_delivered_hc_pre:
+            return torch.ops._C_ascend.npu_hc_pre_v2(
+                x, hc_fn, hc_scale, hc_base, self.hc_mult, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps
+            )
+        return dsa_cann_ops.mhc_pre_sinkhorn(
+            x,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            hc_mult=self.hc_mult,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
+            hc_eps=self.hc_eps,
+            norm_eps=self.norm_eps,
+            out_flag=False,
         )
-        return y
 
     def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
-        y = torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(dim=0), residual.unsqueeze(dim=0), post.unsqueeze(dim=0), comb.unsqueeze(dim=0)
-        )
-        return y.squeeze(dim=0)
+        if not self._use_pta_hc_post:
+            y = torch.ops._C_ascend.npu_hc_post(
+                x.unsqueeze(dim=0), residual.unsqueeze(dim=0), post.unsqueeze(dim=0), comb.unsqueeze(dim=0)
+            )
+            return y.squeeze(dim=0)
+        return dsa_cann_ops.mhc_post_npu(residual, comb, x, post)
 
     def forward(
         self,
@@ -1194,6 +1220,20 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model._set_aux_hidden_state_layers(layers)
 
+    def reset_weight_dependent_caches(self) -> None:
+        """Invalidate state derived from weight values rather than identity.
+
+        Reload paths write into the existing Parameter storage, so caches keyed
+        on tensor identity stay valid while their contents go stale.
+        """
+        for module in self.modules():
+            # Attention impls are plain objects attached to the attention
+            # module, so the module walk does not reach them.
+            impl = getattr(module, "impl", None)
+            reset = getattr(impl, "reset_weight_dependent_caches", None)
+            if reset is not None:
+                reset()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         rocm_aiter_moe_shared_expert_enabled = rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
         rocm_aiter_moe_shared_expert_enabled = getattr(get_ascend_config(), "mix_placement", False)
@@ -1407,4 +1447,5 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
 
+        self.reset_weight_dependent_caches()
         return loaded_params

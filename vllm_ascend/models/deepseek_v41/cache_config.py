@@ -59,6 +59,21 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
+def indexer_fp8_cache_contract() -> bool:
+    """Whether the indexer cache is an FP8 E4M3 plane with FP32 descales.
+
+    The cache spec and the write path must agree: if the plane were allocated in
+    the INT8 layout while the quantiser emitted E4M3 (or the other way round),
+    ``scatter_sk`` would convert the values numerically instead of copying
+    bytes and the index selection would degrade silently. This function is the
+    single decision both sides call, and it is False on the packed A5 ABI, which
+    has its own layout.
+    """
+    if uses_a5_packed_cache():
+        return False
+    return get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
+
+
 def validate_topology(parallel: ParallelConfig) -> None:
     if parallel.pipeline_parallel_size != 1:
         raise ValueError("V4.1 producer DCP requires PP=1.")
@@ -144,10 +159,18 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
     if uses_a5_packed_cache():
         if head_size != INDEX_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {INDEX_HEAD_DIM}, got {head_size}")
+        # MX-FP4: two values per byte plus one E8M0 scale per 32 values.
         scale_dim = head_size // 32
+        scale_dtype = torch.uint8
         head_size //= 2
         dtype = torch.uint8
-        scale_dtype = torch.uint8
+    elif indexer_fp8_cache_contract():
+        # The FP8 quant-lightning-indexer kernel reads an E4M3 key plane with
+        # FP32 descales; an INT8 plane fails with EZ1009. This is the same
+        # quantisation contract the A5 packed path uses, in the standard layout.
+        dtype = torch.float8_e4m3fn
+        scale_dim = 1
+        scale_dtype = torch.float32
     else:
         dtype = torch.int8
         scale_dim = 1

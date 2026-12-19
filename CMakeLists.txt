@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
-project(vllm_ascend_C)
+
+if(SOC_VERSION MATCHES "ascend960")
+  # Register ASC (bisheng) before project() so A6 builds dav-9201 kernels;
+  # other SoCs stay on the legacy ascendc.cmake path.
+  find_package(ASC REQUIRED)
+  project(vllm_ascend_C ASC CXX)
+else()
+  project(vllm_ascend_C)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 
@@ -37,17 +45,6 @@ if (CMAKE_INSTALL_PREFIX STREQUAL /usr/local)
 endif()
 
 set(ASCEND_CANN_PACKAGE_PATH ${ASCEND_HOME_PATH})
-if(EXISTS ${ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake)
-    set(ASCENDC_CMAKE_DIR ${ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake)
-elseif(EXISTS ${ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
-    set(ASCENDC_CMAKE_DIR ${ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
-elseif(EXISTS ${ASCEND_HOME_PATH}/ascendc_devkit/tikcpp/samples/cmake)
-    set(ASCENDC_CMAKE_DIR ${ASCEND_HOME_PATH}/ascendc_devkit/tikcpp/samples/cmake)
-else()
-    message(FATAL_ERROR "ascendc_kernel_cmake does not exist, please check whether the cann package is installed.")
-endif()
-
-include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 
 file(GLOB KERNEL_FILES
 ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
@@ -56,39 +53,36 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
-if(SOC_VERSION MATCHES "ascend950")
+if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
+elseif(SOC_VERSION MATCHES "ascend960")
+    set_source_files_properties(${VLLM_ASCEND_CUSTOM_OP} PROPERTIES LANGUAGE ASC)
+    add_library(vllm_ascend_kernels SHARED ${VLLM_ASCEND_CUSTOM_OP})
+    target_compile_options(vllm_ascend_kernels PRIVATE
+        $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=dav-9201>
+    )
+    link_asc_runtime_libs(vllm_ascend_kernels "${ASCEND_CANN_PACKAGE_PATH}/lib64")
 else()
+    if(EXISTS ${ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake)
+        set(ASCENDC_CMAKE_DIR ${ASCEND_HOME_PATH}/tools/tikcpp/ascendc_kernel_cmake)
+    elseif(EXISTS ${ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
+        set(ASCENDC_CMAKE_DIR ${ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
+    elseif(EXISTS ${ASCEND_HOME_PATH}/ascendc_devkit/tikcpp/samples/cmake)
+        set(ASCENDC_CMAKE_DIR ${ASCEND_HOME_PATH}/ascendc_devkit/tikcpp/samples/cmake)
+    else()
+        message(FATAL_ERROR "ascendc_kernel_cmake does not exist, please check whether the cann package is installed.")
+    endif()
+    include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
-    # Let the LoRA kernels see the 310P platform so the bf16 branch is compiled
-    # out consistently in both the host and device passes (310P has no bf16
-    # vector support; the Python side already falls back to torch ops).
-    # ascendc_library forwards compile definitions from the internal
-    # "${target}_interface" target to its external device/host projects, so the
-    # definition must be attached there instead of to the library target.
-    if(SOC_VERSION MATCHES "ascend310p.*")
-        target_compile_definitions(vllm_ascend_kernels_interface PRIVATE ASCEND_PLATFORM_310P)
-        # The legacy host project does not receive DEFINITIONS from its parent;
-        # it only reads HOST_COMPILE_OPTIONS from the interface target, so the
-        # macro has to go through that channel for the host pass as well.
-        set_target_properties(vllm_ascend_kernels_interface PROPERTIES
-            HOST_COMPILE_OPTIONS "-DASCEND_PLATFORM_310P")
-    endif()
 endif()
 
 message("TORCH_NPU_PATH is ${TORCH_NPU_PATH}")
 
-if(SOC_VERSION MATCHES "ascend310p.*")
-    file(GLOB VLLM_ASCEND_SRC
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
-else()
-    file(GLOB VLLM_ASCEND_SRC
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
-endif()
+file(GLOB VLLM_ASCEND_SRC
+  ${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
 
 # Sparse KV cache offloading is currently supported on Atlas A3 only.
 if(SOC_VERSION MATCHES "ascend910_93.*")
@@ -198,6 +192,11 @@ if(SOC_VERSION MATCHES "ascend310p.*")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
 endif()
 
+# Skip registering custom ops replaced by CANN delivered ops on A6 (see csrc/build_aclnn.sh).
+if(SOC_VERSION MATCHES "ascend960")
+    target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_960)
+endif()
+
 if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950"))
     target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
 endif()
@@ -230,19 +229,10 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
-if(SOC_VERSION MATCHES "ascend950")
-  target_link_libraries(
-    vllm_ascend_C
-    PUBLIC
-    ${VLLM_ASCEND_C_COMMON_LIBS}
-  )
+if(TARGET vllm_ascend_kernels)
+  target_link_libraries(vllm_ascend_C PUBLIC vllm_ascend_kernels ${VLLM_ASCEND_C_COMMON_LIBS})
 else()
-  target_link_libraries(
-    vllm_ascend_C
-    PUBLIC
-    vllm_ascend_kernels
-    ${VLLM_ASCEND_C_COMMON_LIBS}
-  )
+  target_link_libraries(vllm_ascend_C PUBLIC ${VLLM_ASCEND_C_COMMON_LIBS})
 endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
@@ -285,8 +275,8 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
-if(SOC_VERSION MATCHES "ascend950")
-  install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
-else()
+if(TARGET vllm_ascend_kernels)
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+else()
+  install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()

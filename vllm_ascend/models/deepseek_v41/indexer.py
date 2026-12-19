@@ -19,6 +19,7 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    indexer_fp8_cache_contract,
     make_folded_index_cache_spec,
     make_index_cache_spec,
     uses_a5_packed_cache,
@@ -68,6 +69,11 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        # The index cache plane and this write path share one contract; the spec
+        # asks the same function, so the two can never pick different layouts.
+        # The packed A5 backend owns the whole indexer contract and returns
+        # before this flag matters.
+        self.fp8_cache = indexer_fp8_cache_contract()
         self.compress_ratio = compress_ratio
         self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
@@ -174,6 +180,13 @@ class DeepseekV41Indexer(nn.Module):
                 dense_query=dense_query,
                 folded=folded,
             )
+        if self.fp8_cache:
+            # Matches the E4M3 key plane and FP32 descale the FP8 QLI kernel
+            # reads; the cache spec in ``make_index_cache_spec`` sets both.
+            quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.float8_e4m3fn)
+            scatter_cache_sk(k_cache, slots, quantized)
+            scatter_cache_sk(scale_cache, slots, scale.unsqueeze(-1).to(torch.float32))
+            return
         quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
         scatter_cache_sk(k_cache, slots, quantized)
         scatter_cache_sk(
@@ -249,6 +262,10 @@ class DeepseekV41Indexer(nn.Module):
     def quantize_query(self, query):
         if self.packed_cache_ops is not None:
             return quantize_mxfp4_indexer(query)
+        if self.fp8_cache:
+            # Same FP8 query quantisation the index cache and QLI kernel use;
+            # the INT8 Triton kernel would produce a layout it cannot read.
+            return DeviceOperator.indexer_quantize_query(query)
         return quantize_indexer_query(query)
 
     def select_projected(
@@ -326,9 +343,6 @@ class DeepseekV41Indexer(nn.Module):
 
         if quantized_query is None:
             quantized_query, query_scale = self.quantize_query(query)
-        weights = weights.to(torch.float16)
-        key, key_scale = source_cache
-        key_scale = key_scale.squeeze(-1)  # Preserve the Hybrid cache page stride.
         cu_seqlens_q = source_metadata.query_start_loc
         seqused_k = source_metadata.cache_seq_lens
         residual = source_metadata.cmp_residual
@@ -347,6 +361,37 @@ class DeepseekV41Indexer(nn.Module):
         # current stream, including during ACL graph capture/replay.
         op_metadata = source_metadata.qli_metadata
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+        delivered_indexer = DeviceOperator.get_dsa_lightning_indexer_op()
+        if delivered_indexer is not None:
+            # The delivered kernel is the only FP8 quant-lightning-indexer
+            # build on this stack; it takes the cache planes and their descales
+            # directly and has no candidate-block semantics, which
+            # ``build_layer_plan`` already accounts for.
+            selected, _ = delivered_indexer(
+                query=quantized_query,
+                key=source_cache[0],
+                weights=DeviceOperator.prepare_dsa_indexer_weights(weights),
+                query_dequant_scale=DeviceOperator.prepare_dsa_indexer_query_scale(query_scale),
+                key_dequant_scale=DeviceOperator.prepare_dsa_indexer_key_scale(source_cache[1]),
+                topk=topk,
+                quant_mode=DeviceOperator.get_dsa_indexer_quant_mode(),
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
+                return_value=0,
+                **common,
+            )
+            selected = prepare_indexer_indices(
+                selected.squeeze(1),
+                positions,
+                self.compress_ratio,
+                indices_output=indices_output,
+                lengths_output=topk_lengths,
+            )
+            return selected, candidates
+
+        weights = weights.to(torch.float16)
+        key, key_scale = source_cache
+        key_scale = key_scale.squeeze(-1)  # Preserve the Hybrid cache page stride.
         mode = 1 if is_candidate_source else 2 if uses_candidate_filter else 3
         candidate_block_length = candidate_lengths if uses_candidate_filter else None
         if uses_candidate_filter:
