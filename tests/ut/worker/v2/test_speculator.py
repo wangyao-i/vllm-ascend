@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -19,8 +20,9 @@ from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import AscendDeviceType, vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import speculator as ar
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
     gather,
@@ -137,6 +139,69 @@ def test_load_draft_model_calls_remove_d2t():
     parent_load_draft_model.assert_called_once_with(target_model, target_attn_layer_names)
     speculator._maybe_remove_d2t.assert_called_once_with(draft_model)
     assert result is draft_model
+
+
+@pytest.mark.parametrize(
+    "limit, expected",
+    [
+        (1, [1]),
+        (7, [1, 2, 3, 4, 5, 6, 7]),
+        (64, [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64]),
+    ],
+)
+def test_init_cudagraph_manager_a6_mtp_request_grid(limit, expected):
+    spec = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    spec.speculative_config = SimpleNamespace(enforce_eager=False, method="mtp")
+    spec.num_speculative_steps = 3
+    spec.device = torch.device("cpu")
+    spec.update_stream = object()
+    compilation = SimpleNamespace(cudagraph_capture_sizes=[4, 8, 16, 32], max_cudagraph_capture_size=32)
+    spec.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=limit), compilation_config=compilation
+    )
+    mode = CUDAGraphMode.FULL_DECODE_ONLY
+    with (
+        patch.object(ar, "get_ascend_device_type", return_value=AscendDeviceType.A6),
+        patch.object(ar.ar_speculator, "SpeculatorCudaGraphManager", side_effect=[MagicMock(), MagicMock()]) as manager,
+    ):
+        spec.init_cudagraph_manager(mode)
+
+    prefill, decode = manager.call_args_list
+    assert prefill.args == (spec.vllm_config, spec.device, mode, 4)
+    assert decode.kwargs == {"decode_query_len": 1}
+    assert decode.args[2] == mode
+    draft = decode.args[0].compilation_config
+    assert draft.cudagraph_capture_sizes == expected
+    assert draft.max_cudagraph_capture_size == limit
+    assert compilation.cudagraph_capture_sizes == [4, 8, 16, 32]
+    assert compilation.max_cudagraph_capture_size == 32
+    assert spec.decode_cudagraph_manager.speculator is spec
+    assert spec.decode_cudagraph_manager.update_stream is spec.update_stream
+
+
+@pytest.mark.parametrize(
+    "device, method, steps, sizes",
+    [
+        (AscendDeviceType.A5, "mtp", 3, [4]),
+        (AscendDeviceType.A6, "mtp", 1, [4]),
+        (AscendDeviceType.A6, "mtp", 3, []),
+        (AscendDeviceType.A6, "eagle3", 3, [4]),
+    ],
+)
+def test_init_cudagraph_manager_preserves_other_paths(device, method, steps, sizes):
+    spec = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    spec.speculative_config = SimpleNamespace(enforce_eager=False, method=method)
+    spec.num_speculative_steps = steps
+    spec.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_capture_sizes=sizes))
+    spec.prefill_cudagraph_manager = MagicMock()
+    spec.decode_cudagraph_manager = MagicMock()
+    spec.update_stream = object()
+    with (
+        patch.object(ar, "get_ascend_device_type", return_value=device),
+        patch.object(TargetDependentARSpeculator, "init_cudagraph_manager") as parent_init,
+    ):
+        spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    parent_init.assert_called_once_with(CUDAGraphMode.FULL_DECODE_ONLY)
 
 
 def test_init_cudagraph_manager_enforce_eager():

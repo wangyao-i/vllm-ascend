@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import logging
+import math
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy
@@ -34,6 +35,7 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as ar_speculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -47,7 +49,7 @@ from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
@@ -65,6 +67,26 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 logger = logging.getLogger(__name__)
+
+
+def _draft_decode_config(config: VllmConfig) -> VllmConfig:
+    """Backport the one-token draft request grid from vLLM #63406."""
+    # vLLM 0.32 reads both limits from the manager's compilation config.
+    # Keep the target and draft prefill on their original token grid.
+    limit = config.scheduler_config.max_num_seqs
+    sizes = []
+    size = 1
+    while size < limit:
+        sizes.append(size)
+        # Same power-of-two stride as upstream decode_cudagraph_capture_grid.
+        stride = 1 << max(0, math.floor(math.log2(0.65 * size ** (2 / 3))))
+        size = (size // stride + 1) * stride
+    sizes.append(limit)
+    draft = copy(config)
+    draft.compilation_config = copy(config.compilation_config)
+    draft.compilation_config.cudagraph_capture_sizes = sizes
+    draft.compilation_config.max_cudagraph_capture_size = limit
+    return draft
 
 
 class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDependentARSpeculator):
@@ -205,11 +227,26 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
+        if (
+            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            and getattr(self.speculative_config, "method", None) == "mtp"
+            and self.num_speculative_steps > 1
+            and self.vllm_config.compilation_config.cudagraph_capture_sizes
+            and get_ascend_device_type() == AscendDeviceType.A6
+        ):
+            # Resolve the patched manager at runtime, just like the upstream
+            # initializer. Only steps after the first consume one token per request.
+            self.prefill_cudagraph_manager = ar_speculator.SpeculatorCudaGraphManager(
+                self.vllm_config, self.device, cudagraph_mode, self.num_speculative_steps + 1
+            )
+            self.decode_cudagraph_manager = ar_speculator.SpeculatorCudaGraphManager(
+                _draft_decode_config(self.vllm_config), self.device, CUDAGraphMode.FULL_DECODE_ONLY, decode_query_len=1
+            )
+        else:
+            super().init_cudagraph_manager(cudagraph_mode)
         assert self.prefill_cudagraph_manager is not None
         assert self.decode_cudagraph_manager is not None
-        # The Ascend graph managers are patched onto the upstream module and
-        # created by super().init_cudagraph_manager without a speculator ref.
+        # Both graph managers are constructed without a speculator reference.
         # They need this speculator to update full-graph params, so set it here.
         self.prefill_cudagraph_manager.speculator = self
         self.decode_cudagraph_manager.speculator = self
