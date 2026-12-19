@@ -2346,11 +2346,15 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             return cache[2]
         if scale.ndim == 3:
             # (in/64, out, 2) layout produced by MXFP8 weight post-processing.
+            if scale.shape[1] % n_groups != 0 or scale.shape[2] != 2:
+                raise ValueError(f"wo_a weight_scale {tuple(scale.shape)} is incompatible with n_groups={n_groups}")
             packed = scale.reshape(scale.shape[0], n_groups, scale.shape[1] // n_groups, 2)
             batched = packed.permute(1, 0, 2, 3)
         elif scale.ndim == 2:
             rows, cols = scale.shape
-            batched = scale.reshape(n_groups, rows // n_groups, -1, 2).transpose(1, 2)
+            if rows % n_groups != 0 or cols % 2 != 0:
+                raise ValueError(f"wo_a weight_scale {tuple(scale.shape)} is incompatible with n_groups={n_groups}")
+            batched = scale.reshape(n_groups, rows // n_groups, cols // 2, 2).transpose(1, 2)
         else:
             raise ValueError(f"wo_a weight_scale has unsupported shape {tuple(scale.shape)}")
         batched = batched.contiguous()

@@ -575,9 +575,6 @@ class NPUWorker(GPUWorker):
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
         self._refresh_after_weight_update()
-        # Layerwise postprocessing is the last write to the weights, so the
-        # value-derived caches are refreshed after it, not only per chunk.
-        self._reset_weight_dependent_caches(self.model_runner.model)
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -645,8 +642,12 @@ class NPUWorker(GPUWorker):
         enabled = get_ascend_config().enable_op_early_start
         if enabled is None and get_current_hardware_profile().supports(HardwareCapability.DISABLE_OP_EARLY_START):
             enabled = False
-        if enabled is not None:
-            torch.npu.set_op_early_start(int(enabled))
+        if enabled is None:
+            return
+        set_early_start = getattr(torch.npu, "set_op_early_start", None)
+        if set_early_start is None:
+            raise RuntimeError("torch.npu.set_op_early_start is not available in this torch_npu build.")
+        set_early_start(int(enabled))
 
     def _init_device(self):
         # vLLM v0.24.0 (PR #45026) removed automatic per-process device
@@ -1743,6 +1744,9 @@ class NPUWorker(GPUWorker):
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
+        # Layerwise postprocessing is the last write to the weights, so refresh
+        # value-derived caches here for both finish_weight_update and reload_weights.
+        self._reset_weight_dependent_caches(self.model_runner.get_model())
 
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)

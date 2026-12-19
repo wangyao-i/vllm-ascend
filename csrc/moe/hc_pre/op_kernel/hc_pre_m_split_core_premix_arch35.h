@@ -96,7 +96,7 @@ public:
         wL1_ = l1Buffer.Get<float>()[L1_BUF_NUM * L1_BUF_OFFSET];
 
         pipe->InitBufPool(tbufPool0, tilingData->bufferPool0Size);
-        tbufPool0.InitBuffer(mmXBuf, CeilDiv(tilingData->mL1Size, GetSubBlockNum()) * RoundUp<float>(tilingData->hcMix) *
+        tbufPool0.InitBuffer(mmXBuf, CeilDiv(tilingData->mL1Size, tilingData->aivPerAic) * RoundUp<float>(tilingData->hcMix) *
                                          sizeof(float));
         mmXLocal = mmXBuf.Get<float>();
 

@@ -140,7 +140,7 @@ struct PackedTileCopyTla {
     using CopyL1ToBT =
         std::conditional_t<HAS_BIAS, Catlass::Gemm::Tile::TileCopyTla<ArchTag, TensorL1Bias, TensorL0Bias>, Catlass::EmptyClass>;
 
-#if (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
+#if (defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510 || CATLASS_ARCH == 9201))
     template <class TensorC>
     using CopyL0CToDst = Catlass::Gemm::Tile::CopyL0CToGmTla<ArchTag, TensorL0C, TensorC, DEQUANT_GRANULARITY, ReluEnable>;
 #endif

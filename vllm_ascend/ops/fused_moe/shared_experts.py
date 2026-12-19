@@ -1347,7 +1347,10 @@ class AscendSharedExperts:
         if delivered:
             fused_activation_available = input_width >= delivered_alignment and input_width % delivered_alignment == 0
         else:
-            fused_activation_available = hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant")
+            fused_activation_available = (
+                input_width % SWIGLU_MX_INPUT_ALIGNMENT == 0
+                and hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant")
+            )
         # Prepared input bypasses the scheme's input padding and quantization.
         # Limit fusion to the existing kernel's BF16/default-MX contract.
         return (

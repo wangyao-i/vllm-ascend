@@ -51,7 +51,7 @@ public:
         // Rows per AIV: half a block on A5 (1 cube : 2 vector), the full block
         // on A6 (1:1). Use the runtime ratio instead of hardcoding 2 (which
         // would compute only half the rows on A6).
-        uint64_t maxMRows = CeilDiv(tilingData->mL1Size, GetSubBlockNum());
+        uint64_t maxMRows = CeilDiv(tilingData->mL1Size, tilingData->aivPerAic);
         uint64_t dPerCore = tilingData->multCoreSplitKSize / tilingData->hcMult;
         uint64_t maxGroupK =
             AscendC::Std::min((uint64_t)tilingData->kL1Size, AscendC::Std::min(dPerCore, (uint64_t)tilingData->d));

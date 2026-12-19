@@ -78,8 +78,7 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
     inherits_target_quant = draft_model_config.model == vllm_config.model_config.model
     spec_pp_support = resolve_spec_pp_support(vllm_config)
     if inherits_target_quant:
-        draft_quant_config = vllm_config.quant_config
-        model_utils.get_draft_quant_config = lambda _vllm_config: draft_quant_config
+        model_utils.get_draft_quant_config = lambda _vllm_config: vllm_config.quant_config
     eagle_utils.maybe_share_target_embed = _pp_safe_maybe_share_target_embed
     try:
         # Native draft loading already sets PP=1, but still reads the target's

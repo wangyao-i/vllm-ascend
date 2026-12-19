@@ -1318,13 +1318,13 @@ class DeepseekV41DecoderLayer(nn.Module):
     # The buffer is allocated once per (weight, dim, pad) and refilled in place:
     # its address is an input of a captured full graph, so dropping the entry
     # would free memory that a replay still reads (or force a recapture).
-    _hc_fn_pad_cache: dict[tuple[int, int, int], list] | None = None
+    _hc_fn_pad_cache: dict[tuple[int, int, int], list[Any]] | None = None
 
     def _pad_hc_fn(self, hc_fn, dim, pad):
         rows = hc_fn.shape[0]
         # ``detach`` keeps the padded copy out of the autograd graph, so it never
         # pins the weight it was derived from.
-        padded = F.pad(hc_fn.detach().view(rows, self.hc_mult, dim), (0, pad))
+        padded = F.pad(hc_fn.detach().reshape(rows, self.hc_mult, dim), (0, pad))
         # The kernel's inv-RMS divides the squared sum by ``hc_mult * d`` with ``d``
         # taken from the *padded* width, so padding widens the mean and makes
         # ``rstd`` sqrt((dim + pad) / dim) too large. The pre/post/comb logits are
@@ -1405,16 +1405,18 @@ class DeepseekV41DecoderLayer(nn.Module):
         # width widens the denominator; the folded weight carries the reciprocal
         # (measured: ``pre`` 5.2e-06 off the reference with the fold, 4.9e-03 without).
         weight = self._padded_hc_fn(hc_fn, dim, pad) if pad else hc_fn
-        # The operator rejects ``numIters`` below 20; V4.1's checkpoint asks for 20 as
-        # well, so this is the model's own value with the operator's floor applied.
-        iters = max(int(self.hc_sinkhorn_iters), 20)
+        if self.hc_mult != 4 or int(self.hc_sinkhorn_iters) != 20:
+            raise ValueError(
+                "Delivered mhc_pre_sinkhorn requires hc_mult == 4 and hc_sinkhorn_iters == 20, "
+                f"got hc_mult={self.hc_mult}, hc_sinkhorn_iters={self.hc_sinkhorn_iters}"
+            )
         y_out, post, comb, pre = dsa_cann_ops.mhc_pre_sinkhorn(
             x_pad,
             weight,
             hc_scale,
             hc_base,
             hc_mult=n,
-            sinkhorn_iters=iters,
+            sinkhorn_iters=int(self.hc_sinkhorn_iters),
             hc_eps=self.hc_eps,
             norm_eps=self.norm_eps,
             out_flag=True,

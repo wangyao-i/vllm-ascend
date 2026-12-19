@@ -2231,7 +2231,7 @@ def _is_glm_model(model_config) -> bool:
     return "glm" in str(model_type).lower()
 
 
-def rms_norm_gamma(weight, x):
+def rms_norm_gamma(weight: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     """Gamma in a dtype aclnnRmsNorm accepts beside x (fp32 stays; else follow x)."""
     if weight.dtype == torch.float32 or weight.dtype == x.dtype:
         return weight

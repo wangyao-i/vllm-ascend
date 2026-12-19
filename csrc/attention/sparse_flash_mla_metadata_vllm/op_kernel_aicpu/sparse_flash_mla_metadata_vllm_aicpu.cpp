@@ -406,10 +406,7 @@ void SparseFlashMlaMetadataVllmCpuKernel::CalcCmpMaskMode()
 ValidSocVersion SparseFlashMlaMetadataVllmCpuKernel::ProcessSocVersion()
 {
     const std::string ascend950 = "Ascend950";
-    // A6 (Ascend960DT) shares A5's parameter/tiling path
-    const std::string ascend960 = "Ascend960";
-    if ((socVersion_.find(ascend950) != std::string::npos) ||
-        (socVersion_.find(ascend960) != std::string::npos)) {
+    if (socVersion_.find(ascend950) != std::string::npos) {
         return ValidSocVersion::ASCEND950;
     } else {
         return ValidSocVersion::ASCEND910;

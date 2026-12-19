@@ -53,7 +53,7 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
-if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
+if(SOC_VERSION MATCHES "ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 elseif(SOC_VERSION MATCHES "ascend960")
     set_source_files_properties(${VLLM_ASCEND_CUSTOM_OP} PROPERTIES LANGUAGE ASC)
@@ -76,6 +76,20 @@ else()
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
+    # Let the LoRA kernels see the 310P platform so the bf16 branch is compiled
+    # out consistently in both the host and device passes (310P has no bf16
+    # vector support; the Python side already falls back to torch ops).
+    # ascendc_library forwards compile definitions from the internal
+    # "${target}_interface" target to its external device/host projects, so the
+    # definition must be attached there instead of to the library target.
+    if(SOC_VERSION MATCHES "ascend310p.*")
+        target_compile_definitions(vllm_ascend_kernels_interface PRIVATE ASCEND_PLATFORM_310P)
+        # The legacy host project does not receive DEFINITIONS from its parent;
+        # it only reads HOST_COMPILE_OPTIONS from the interface target, so the
+        # macro has to go through that channel for the host pass as well.
+        set_target_properties(vllm_ascend_kernels_interface PROPERTIES
+            HOST_COMPILE_OPTIONS "-DASCEND_PLATFORM_310P")
+    endif()
 endif()
 
 message("TORCH_NPU_PATH is ${TORCH_NPU_PATH}")

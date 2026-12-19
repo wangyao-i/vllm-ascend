@@ -19,11 +19,11 @@ arguments (``input_ids`` / ``tid2eid``) directly.
 
 from __future__ import annotations
 
-from functools import lru_cache
 import importlib
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -317,6 +317,10 @@ def _compressor_norm_and_rope(
                 f"compressor partial RoPE epilogue expects 2-D [rows, D] output, got shape {tuple(normalized.shape)}"
             )
         head_dim = normalized.shape[-1]
+        if rope.head_dim > head_dim:
+            raise ValueError(
+                f"compressor partial RoPE head_dim ({rope.head_dim}) exceeds output dim ({head_dim})"
+            )
         # Delivered ``inplace_partial_rotary_mul`` requires 4-D x, cos and sin
         # together (EZ0013 otherwise). Restore unit axes on a view via
         # ``unsqueeze`` so the in-place write mutates ``normalized``.

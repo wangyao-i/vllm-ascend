@@ -53,7 +53,7 @@ public:
 
         pipe->InitBufPool(tbufPool0, tilingData->bufferPool0Size);
         tbufPool0.InitBuffer(mmXBuf,
-                             CeilDiv(tilingData->mL1Size, GetSubBlockNum()) * RoundUp<float>(tilingData->hcMix) *
+                             CeilDiv(tilingData->mL1Size, tilingData->aivPerAic) * RoundUp<float>(tilingData->hcMix) *
                                  sizeof(float));
         mmXLocal = mmXBuf.Get<float>();
 

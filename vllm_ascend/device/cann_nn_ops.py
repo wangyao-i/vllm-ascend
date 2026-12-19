@@ -63,8 +63,8 @@ op shows up as that op being unavailable.
 
 from __future__ import annotations
 
-from functools import lru_cache
 import importlib
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -270,8 +270,13 @@ def swiglu_group_quant(
             group_index = group_index.to(torch.int64)
         if not group_index.is_contiguous():
             group_index = group_index.contiguous()
-    if topk_weight is not None and not topk_weight.is_contiguous():
-        topk_weight = topk_weight.contiguous()
+    if topk_weight is not None:
+        if topk_weight.dtype != torch.float32:
+            raise ValueError(
+                f"cann_ops_nn.swiglu_group_quant requires float32 topk_weight for modes 0/1, got {topk_weight.dtype}"
+            )
+        if not topk_weight.is_contiguous():
+            topk_weight = topk_weight.contiguous()
 
     # MX quant (delivered quant_mode=1) requires round_scale=True on the
     # delivered kernel; the custom op ignored its round_scale flag.

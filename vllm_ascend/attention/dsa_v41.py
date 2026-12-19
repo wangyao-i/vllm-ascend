@@ -381,7 +381,6 @@ def _request_counts(common: Any, num_reqs: int):
     return num_decodes, num_decode_tokens, num_prefills, num_prefill_tokens
 
 
-@lru_cache(maxsize=1)
 def _sk_cache_store_supported() -> bool:
     """Whether the custom ``npu_scatter_nd_update_sk`` store applies here.
 
@@ -434,14 +433,16 @@ def scatter_cache_sk(
 def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
     """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk].
 
-    v7: the A6 kernel dereferences every slot of this list, so the -1 sentinel
-    used to mean "no entry" traps it (MTE 95 / 507015).  Pin invalid slots to 0
-    instead: capture-time dummy selections are entirely invalid, which used to
-    make every captured graph fault on replay.
+    On delivered SMLA stacks (A6), the kernel dereferences every slot of this
+    list so the ``-1`` sentinel traps (MTE 95 / 507015); pin invalid slots to
+    ``0`` there while keeping ``-1`` on other profiles.
     """
-    indices = indices.clamp_min(0)
+    clamp_invalid = get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED)
+    pad_value = 0 if clamp_invalid else -1
+    if clamp_invalid:
+        indices = indices.clamp_min(0)
     if indices.shape[-1] < topk:
-        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=0)
+        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=pad_value)
     return indices.unsqueeze(1).contiguous().int()
 
 
@@ -1214,8 +1215,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._dspark_swa_lengths = None
         self._cache_seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
-        self._smla_metadata = torch.zeros(smla_metadata_size, dtype=torch.int32, device=device)
-        self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
+        self._smla_metadata = torch.zeros(
+            max(smla_metadata_size, get_current_hardware_profile().smla_metadata_size),
+            dtype=torch.int32,
+            device=device,
+        )
+        self._qli_metadata = torch.zeros(
+            max(query_metadata_size, get_current_hardware_profile().smla_metadata_size),
+            dtype=torch.int32,
+            device=device,
+        )
         if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
@@ -1302,14 +1311,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         was_enabled = self._device_metadata_enabled
         was_in_graph = self._device_metadata_in_graph
         if in_graph and not self._uses_a5_packed_cache:
-            # The A5 packed backend is the validated capture path. The standard
-            # backend is A6's normal decode path (Model Runner V2 runs the full
-            # graph, so every step builds metadata in-graph); the capture is
-            # therefore allowed and only its replay correctness still needs
-            # on-card validation. Log once: this runs per cache group per step.
+            if not get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED):
+                raise ValueError("Captured V4.1 device metadata currently requires the A5 packed-cache backend")
             logger.warning_once(
-                "V4.1 device metadata is captured without the A5 packed-cache backend; this is the "
-                "normal A6 path, and its replay correctness has not been validated on hardware yet."
+                "V4.1 device metadata is captured without the A5 packed-cache backend; "
+                "replay correctness must be validated on hardware."
             )
         self.enable_device_metadata()
         self._device_metadata_in_graph = in_graph
@@ -1740,10 +1746,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         else:
             req.ori_win_left = max(0, window_size - 1)
             req.ori_win_right = 0
-        if req.ori_mask_mode == 4 and req.ori_sparse_indices is not None:
-            # v6: band mode owns visibility (window + ori_topk_length); an index
-            # list is illegal there and its -1 padding traps the kernel
-            # (MTE 95 / 507015).  Capture still hands one over for draft rows.
+        if (
+            req.ori_mask_mode == 4
+            and req.ori_sparse_indices is not None
+            and get_current_hardware_profile().supports(HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED)
+        ):
+            # Band mode owns visibility (window + ori_topk_length); passing an
+            # index list with -1 padding traps the delivered kernel (MTE 95).
             req.ori_sparse_indices = None
         return max_ori_seq_len
 
@@ -2076,9 +2085,12 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     has_cmp_kv=has_compressed,
                     metadata_size=get_current_hardware_profile().smla_metadata_size,
                 )
-                if self._smla_metadata.numel() != value.numel():
-                    self._smla_metadata.resize_(value.numel())
-                self._smla_metadata.copy_(value)
+                if value.numel() > self._smla_metadata.numel():
+                    raise ValueError(
+                        f"SMLA metadata ({value.numel()}) exceeds persistent buffer capacity "
+                        f"({self._smla_metadata.numel()})"
+                    )
+                self._smla_metadata[: value.numel()].copy_(value)
 
             req.smla_metadata = self._publish_task(
                 self.common_v41_smla_metadata,
@@ -2208,15 +2220,15 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                     )
                     # The delivered metadata length follows the kernel tiling
                     # (not the 1024-int32 A5 layout), so match it first.
-                    if self._qli_metadata.numel() != value.numel():
-                        self._qli_metadata.resize_(value.numel())
-                    self._qli_metadata.copy_(value)
+                    if value.numel() > self._qli_metadata.numel():
+                        raise ValueError(
+                            f"QLI metadata ({value.numel()}) exceeds persistent buffer capacity "
+                            f"({self._qli_metadata.numel()})"
+                        )
+                    self._qli_metadata[: value.numel()].copy_(value)
             elif DeviceOperator.get_dsa_lightning_indexer_op() is not None:
                 # The delivered quant_lightning_indexer kernel has its own
                 # metadata operator and rejects the in-tree 1024-int32 layout.
-                # Its output length follows the tiling parameters (1288 for a
-                # single request), so resize the published buffer to the
-                # operator's size before copying instead of assuming one.
                 def build_qli_metadata() -> None:
                     value = DeviceOperator.get_dsa_lightning_indexer_metadata_op(
                         num_heads_q=int(get_config_value(text_config, "index_n_heads")),
@@ -2235,9 +2247,12 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
-                    if self._qli_metadata.numel() != value.numel():
-                        self._qli_metadata.resize_(value.numel())
-                    self._qli_metadata.copy_(value)
+                    if value.numel() > self._qli_metadata.numel():
+                        raise ValueError(
+                            f"QLI metadata ({value.numel()}) exceeds persistent buffer capacity "
+                            f"({self._qli_metadata.numel()})"
+                        )
+                    self._qli_metadata[: value.numel()].copy_(value)
 
             else:
 
@@ -2259,9 +2274,12 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
-                    if self._qli_metadata.numel() != value.numel():
-                        self._qli_metadata.resize_(value.numel())
-                    self._qli_metadata.copy_(value)
+                    if value.numel() > self._qli_metadata.numel():
+                        raise ValueError(
+                            f"QLI metadata ({value.numel()}) exceeds persistent buffer capacity "
+                            f"({self._qli_metadata.numel()})"
+                        )
+                    self._qli_metadata[: value.numel()].copy_(value)
 
             req.qli_metadata = self._publish_task(
                 self.common_v41_batch_metadata,

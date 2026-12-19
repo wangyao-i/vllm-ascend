@@ -871,7 +871,13 @@ class BaseDeviceAdaptor:
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+    ):
         """Part1 of multi-stream indexer scatter.
         Non-A5: quantize kv + scatter k_cache.
         Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None."""
@@ -1653,6 +1659,30 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return q_quant, q_scale
 
     @staticmethod
+    def _scatter_indexer_kv(kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping) -> None:
+        if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            if indexer_scale_cache is None:
+                raise ValueError(
+                    "INDEXER_QUANT_CACHE_DELIVERED requires separate indexer_scale_cache for delivered "
+                    "indexer_quant_cache."
+                )
+            _dsa_cann_ops().indexer_quant_cache(
+                indexer_k_cache,
+                indexer_scale_cache,
+                kv,
+                slot_mapping,
+                quant_mode="fp8",
+                round_scale=True,
+            )
+            return
+        torch.ops._C_ascend.indexer_compress_epilog_v2(
+            indexer_compress_cache=indexer_full_cache.view(torch.uint8),
+            x=kv,
+            slot_mapping=slot_mapping,
+            layout=2,
+        )
+
+    @staticmethod
     def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
         """Quantize q (fp8) and scatter kv via delivered ``indexer_quant_cache`` or in-tree custom op."""
         q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
@@ -1660,27 +1690,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         kv_out = kv
         kv_scale_out = None
         if kv is not None:
-            if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-                if indexer_scale_cache is None:
-                    raise ValueError(
-                        "INDEXER_QUANT_CACHE_DELIVERED requires separate indexer_scale_cache for delivered "
-                        "indexer_quant_cache."
-                    )
-                _dsa_cann_ops().indexer_quant_cache(
-                    indexer_k_cache,
-                    indexer_scale_cache,
-                    kv,
-                    slot_mapping,
-                    quant_mode="fp8",
-                    round_scale=True,
-                )
-            else:
-                torch.ops._C_ascend.indexer_compress_epilog_v2(
-                    indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-                    x=kv,
-                    slot_mapping=slot_mapping,
-                    layout=2,
-                )
+            A5DeviceAdaptor._scatter_indexer_kv(
+                kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping
+            )
 
         return q, q_scale, kv_out, kv_scale_out
 
@@ -1697,27 +1709,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         in-tree ``indexer_compress_epilog_v2``. Returns (kv, None) to signal Part3 is a no-op."""
         if kv is None:
             return None, None
-        if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            if indexer_scale_cache is None:
-                raise ValueError(
-                    "INDEXER_QUANT_CACHE_DELIVERED requires separate indexer_scale_cache for delivered "
-                    "indexer_quant_cache."
-                )
-            _dsa_cann_ops().indexer_quant_cache(
-                indexer_k_cache,
-                indexer_scale_cache,
-                kv,
-                slot_mapping,
-                quant_mode="fp8",
-                round_scale=True,
-            )
-        else:
-            torch.ops._C_ascend.indexer_compress_epilog_v2(
-                indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-                x=kv,
-                slot_mapping=slot_mapping,
-                layout=2,
-            )
+        A5DeviceAdaptor._scatter_indexer_kv(
+            kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping
+        )
         return kv, None
 
     @staticmethod
@@ -2512,10 +2506,17 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         key = kv_cache[indexer_k_cache_idx]
         key_scale = kv_cache[indexer_scale_cache_idx]
         if key_scale.dim() == key.dim():
-            key_scale = key_scale.squeeze(-1) if key_scale.shape[-1] == 1 else key_scale.reshape(tuple(key.shape[:-1]))
+            if key_scale.shape[-1] != 1:
+                raise ValueError(
+                    "Expected trailing singleton scale dim when key_scale rank matches key rank, "
+                    f"got key={tuple(key.shape)}, key_scale={tuple(key_scale.shape)}"
+                )
+            key_scale = key_scale.squeeze(-1)
+        if q_li_shape_ori is None or q_li_scale is None:
+            raise ValueError("A6 C8 quant_lightning_indexer requires q_li_shape_ori and q_li_scale.")
         query = q_li.view(q_li_shape_ori)
         query_scale = q_li_scale.view(q_li_shape_ori[:-1])
-        cu_seqlens_q = F.pad(actual_seq_lengths_query, (1, 0), value=0)
+        cu_seqlens_q = F.pad(actual_seq_lengths_query.to(torch.int32), (1, 0), value=0)
         seqused_k = actual_seq_lengths_key
 
         quant_mode = A6DeviceAdaptor.get_dsa_indexer_quant_mode()
@@ -2531,7 +2532,7 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
             max_seqlen_q=-1,
             max_seqlen_k=-1,
             layout_q="TND",
-            layout_k="PA_BSND",
+            layout_k="PA_BBND",
             mask_mode=3,
             cmp_ratio=1,
         )
@@ -2549,7 +2550,7 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
             metadata=metadata,
             max_seqlen_q=-1,
             layout_q="TND",
-            layout_k="PA_BSND",
+            layout_k="PA_BBND",
             mask_mode=3,
             cmp_ratio=1,
             return_value=0,

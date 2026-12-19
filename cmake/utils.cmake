@@ -29,7 +29,7 @@ endmacro()
 # CANN's ascendc_library() helper (e.g. A6 / dav-9201).
 function (link_asc_runtime_libs TARGET LIB_DIR)
   if(NOT EXISTS "${LIB_DIR}/libascendc_runtime.a")
-    return()
+    message(FATAL_ERROR "Required ${LIB_DIR}/libascendc_runtime.a not found for ASC target ${TARGET}.")
   endif()
   set(_runtime_libs "${LIB_DIR}/libascendc_runtime.a")
   foreach(_shim profapi mmpa unified_dlog ascend_dump runtime error_manager c_sec)

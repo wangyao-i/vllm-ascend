@@ -92,7 +92,7 @@ extern "C" __global__ __aicore__ void hc_pre(GM_ADDR x, GM_ADDR hc_fn, GM_ADDR h
             op.Process();
         }
 #else
-      // A3 / A5 / A6-Ascend960DT(9201): legacy kernels, tiling keys 0/1/2
+        // Legacy kernels (tiling keys 0/1).
         if (TILING_KEY_IS(0)) {
             GET_TILING_DATA_WITH_STRUCT(HcPreTilingData, tiling_data_in, tiling);
             const HcPreTilingData *__restrict tilingData = &tiling_data_in;

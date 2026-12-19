@@ -773,6 +773,11 @@ class DeepseekV4DecoderLayer(nn.Module):
         self._use_delivered_hc_pre = profile.supports(HardwareCapability.MHC_PRE_DELIVERED)
         self._use_pta_hc_post = profile.supports(HardwareCapability.MHC_POST_PTA)
         if self._use_delivered_hc_pre:
+            if self.hc_mult != 4 or int(self.hc_sinkhorn_iters) != 20:
+                raise ValueError(
+                    "Delivered mhc_pre_sinkhorn requires hc_mult == 4 and hc_sinkhorn_iters == 20, "
+                    f"got hc_mult={self.hc_mult}, hc_sinkhorn_iters={self.hc_sinkhorn_iters}"
+                )
             dsa_cann_ops.warmup_cann_ops()
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size

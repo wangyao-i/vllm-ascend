@@ -211,6 +211,8 @@ class HardwareCapability(Enum):
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
     LOCAL_KV_COMM_RESOURCE = auto()
+    # Disable PTA op_early_start during device initialization when a chip's
+    # runtime rejects or regresses with it enabled.
     DISABLE_OP_EARLY_START = auto()
     # Use vLLM-Ascend's custom BGMV/SGMV LoRA kernels when rank constraints also pass.
     LORA_CUSTOM_OPS = auto()
@@ -464,6 +466,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
+        HardwareCapability.GEMMA_RMS_NORM_OP,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
         HardwareCapability.FOREACH_ADD_V2,
@@ -583,6 +586,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FUSED_MOE_COMPATIBILITY,
                     HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
                     HardwareCapability.GDN_COMPATIBILITY,
+                    HardwareCapability.GEMMA_RMS_NORM_OP,
                     HardwareCapability.IRQ_CPU_RESERVATION,
                     HardwareCapability.LORA_CUSTOM_OPS,
                     HardwareCapability.NPU_TOP_K_TOP_P,
@@ -685,7 +689,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_FP8_WEIGHT_FORMATS,
             # Explicit whitelist matching the A5 profile pattern.
             # Deliberately excluded from A5's set:
-            # - ATB_EXTENSIONS, ATB_WARMUP (no nnal/libatb.so on A6 hosts)
             # - DSV41_PACKED_CACHE, SCATTER_ND_CACHE_STORE, SCATTER_ND_FP8_CACHE_STORE
             #   (generic cache writes; packed-cache ops are not registered on A6)
             # - FLASH_ATTN_NPU_3 (no A6 model tiling entry)
@@ -693,7 +696,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # - GRAPH_MM_REDUCE_SCATTER_FUSION (AIV comm mode rejected on A6)
             # - FOREACH_ADD_V2 (only in-place V1 exists on A6)
             # - NPU_TOP_K_TOP_P (no ascend960dt TopKTopP binary)
-            # - GEMMA_RMS_NORM_OP (no ascend960dt GemmaRmsNorm binary)
+            # (ATB_EXTENSIONS, ATB_WARMUP, and GEMMA_RMS_NORM_OP are also absent.)
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,

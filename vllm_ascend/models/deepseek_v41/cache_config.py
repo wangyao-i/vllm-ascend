@@ -166,8 +166,8 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype = torch.uint8
     elif indexer_fp8_cache_contract():
         # The FP8 quant-lightning-indexer kernel reads an E4M3 key plane with
-        # FP32 descales; an INT8 plane fails with EZ1009. This is the same
-        # quantisation contract the A5 packed path uses, in the standard layout.
+        # FP32 descales; an INT8 plane fails with EZ1009. This matches the
+        # non-packed DSV4 FP8 indexer contract (not A5 packed MXFP4).
         dtype = torch.float8_e4m3fn
         scale_dim = 1
         scale_dtype = torch.float32

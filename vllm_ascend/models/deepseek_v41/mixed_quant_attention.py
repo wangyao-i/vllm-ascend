@@ -93,11 +93,17 @@ def _qli(
     )
     if len(result) == 4:
         indices, _, candidate_out, candidate_length = result
-    else:
-        # Older delivered packages return only (indices, values).
+    elif len(result) == 2:
+        if is_candidate_source:
+            raise RuntimeError(
+                "Installed quant_lightning_indexer returned 2 values and does not support "
+                "candidate-source mode; upgrade the operator package."
+            )
         indices, _ = result
         candidate_out = candidates
         candidate_length = candidate_lengths
+    else:
+        raise RuntimeError(f"Unexpected quant_lightning_indexer return arity: {len(result)}")
     if is_candidate_source:
         candidate_lengths.copy_(candidate_length)
     selected = prepare_indexer_indices(

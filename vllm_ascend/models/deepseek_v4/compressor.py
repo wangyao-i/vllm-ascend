@@ -306,7 +306,7 @@ class Compressor(nn.Module):
             start_pos=compressor_metadata.start_pos,
             rope_head_dim=self.rope_head_dim,
             cmp_ratio=self.compress_ratio,
-            coff=2 if self.overlap else 1,
+            coff=self.coff,
             norm_eps=self.norm_eps,
         )
         # The scheduler reserves physical block 0 as the null page. Dummy
