@@ -1,0 +1,8 @@
+pr: 94
+entries:
+  - category: bugfix
+    text: >-
+      Fixed excessive padding for low-concurrency multi-step MTP on A6 with
+      model runner V2. Draft steps after the first now capture graphs by
+      request count, which can increase graph memory usage.
+    hardware: [A6]
