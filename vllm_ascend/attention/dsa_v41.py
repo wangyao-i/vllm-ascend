@@ -313,20 +313,6 @@ class DeepseekV41PreparedIndexer:
     dense_mqa_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
-def _skip_null_page_slots(slots: torch.Tensor, storage_block_size: int) -> torch.Tensor:
-    """Replace compressed slots that land in physical block 0 with the skip marker.
-
-    ``storage_block_size`` is the number of compressed rows one scheduler block
-    stores (not the unbounded token count), so physical block 0 — the page the
-    scheduler reserves as its null page — owns compressed slots
-    ``[0, storage_block_size)``. Dummy or padded rows can still complete a
-    compression group inside that page, and a rank reading it returns NaN rows
-    from the first sparse-attention layer, so those writes must be dropped with
-    the same ``-1`` sentinel the KV scatter already uses.
-    """
-    return slots.masked_fill((slots >= 0) & (slots < storage_block_size), -1)
-
-
 def compressed_slot_mapping(slot_mapping: torch.Tensor, ratio: int) -> torch.Tensor:
     """Convert original-token physical slots to completed compressed slots.
 
@@ -381,15 +367,6 @@ def _request_counts(common: Any, num_reqs: int):
     return num_decodes, num_decode_tokens, num_prefills, num_prefill_tokens
 
 
-def _sk_cache_store_supported() -> bool:
-    """Whether the custom ``npu_scatter_nd_update_sk`` store applies here.
-
-    The kernel library is built for one SoC family, so a stack without the
-    contract has no kernel for it and the call fails instead of falling back.
-    """
-    return get_current_hardware_profile().supports(HardwareCapability.SCATTER_ND_CACHE_STORE)
-
-
 # Cache dtypes whose rows are raw bytes. Both stores below copy them unchanged,
 # and aclnnScatterNdUpdateSk has no DT_UINT8 build.
 _BYTE_CACHE_DTYPES = (torch.uint8, torch.int8, torch.float8_e4m3fn, torch.float8_e5m2)
@@ -420,7 +397,7 @@ def scatter_cache_sk(
         if cache.dtype in _BYTE_CACHE_DTYPES:
             store = cache.view(torch.int8)
             updates = updates.view(torch.int8)
-    if not _sk_cache_store_supported():
+    if not get_current_hardware_profile().supports(HardwareCapability.SCATTER_ND_CACHE_STORE):
         # No SK kernel on this stack: use the stride-aware Triton writer that
         # the DeepSeek-V4 cache path already runs here. A generic ACLNN
         # scatter cannot express the packed page stride, and the PTA
@@ -1555,9 +1532,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
-                        # Physical block 0 is the scheduler's reserved null page;
-                        # see ``_skip_null_page_slots``.
-                        active_slots = _skip_null_page_slots(active_slots, req.storage_block_size)
+                        # Physical block 0 is the scheduler's reserved null page; drop
+                        # compressed slots in [0, storage_block_size) so padded rows
+                        # cannot write into it and trigger NaNs in sparse attention.
+                        active_slots = active_slots.masked_fill(
+                            (active_slots >= 0) & (active_slots < req.storage_block_size), -1
+                        )
                     # The common slot-mapping producer already marks padding as PAD.
                     valid = active_slots >= 0
                     if compressed and req.compress_ratio == 2:

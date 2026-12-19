@@ -1183,20 +1183,6 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
     return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
 
 
-def _hc_pre_pad_scale(dim: int, pad: int) -> float:
-    """Scale that undoes the padded hc_pre ``rstd`` inflation.
-
-    The kernel's inv-RMS divides the squared sum by the flattened width it is
-    handed, so folding ``pad`` zero columns leaves the sum untouched but widens
-    the mean, and ``rstd`` comes out sqrt((dim + pad) / dim) too large. The
-    pre/post/comb logits are ``(hc_fn @ x) * rstd``, so folding this reciprocal
-    into ``hc_fn`` restores them; ``base``, ``scale`` and ``pre_mix`` are additive
-    and stay unscaled. ``y`` is the premix kernels' ``sum(hc) pre_mix * x``, which
-    never multiplies by ``rstd``, so it must not be scaled.
-    """
-    return (dim / (dim + pad)) ** 0.5
-
-
 class DeepseekV41DecoderLayer(nn.Module):
     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
 
@@ -1331,7 +1317,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         # ``(hc_fn @ x) * rstd``, so folding the reciprocal into the padded weight
         # restores them; ``base``, ``scale`` and ``pre_mix`` are additive and must
         # stay unscaled. ``y`` never multiplies by ``rstd`` (see below).
-        padded = padded * _hc_pre_pad_scale(dim, pad)
+        padded = padded * (dim / (dim + pad)) ** 0.5
         return padded.reshape(rows, self.hc_mult * (dim + pad))
 
     def _padded_hc_fn(self, hc_fn, dim, pad):

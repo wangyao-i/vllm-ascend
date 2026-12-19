@@ -48,48 +48,6 @@ from vllm_ascend.ops.triton.compressor.dsv4_compressor import compressor_from_pr
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
-def _compressor_op(
-    x,
-    wkv_weight,
-    wgate_weight,
-    state_cache,
-    ape,
-    norm_weight,
-    rope_sin,
-    rope_cos,
-    **kwargs,
-):
-    """Run the compressor op; A6 uses the delivered compressor plus the shim's
-    RMSNorm+partial-RoPE epilogue, other SoCs keep the in-tree fused custom op."""
-    if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
-        return dsa_cann_ops.compressor(
-            x,
-            wkv_weight,
-            wgate_weight,
-            state_cache,
-            ape,
-            norm_weight=norm_weight,
-            rope_sin=rope_sin,
-            rope_cos=rope_cos,
-            rotary_mode=2,
-            cache_mode=1,
-            **kwargs,
-        )
-    return torch.ops._C_ascend.compressor(
-        x,
-        wkv_weight,
-        wgate_weight,
-        state_cache,
-        ape,
-        norm_weight,
-        rope_sin,
-        rope_cos,
-        rotary_mode=2,
-        cache_mode=1,
-        **kwargs,
-    )
-
-
 class AscendCompressorStateCache(CompressorStateCache):
     def __init__(
         self,
@@ -291,15 +249,7 @@ class Compressor(nn.Module):
                 owners=owners,
             )
             return compressed_kv, slot_mapping
-        compressed_kv = _compressor_op(
-            hidden_states,
-            self.wkv.weight,
-            self.wgate.weight,
-            state_cache.squeeze(-2),
-            self.ape,
-            self.norm.weight,
-            compress_sin.view(-1, compress_sin.shape[-1]),
-            compress_cos.view(-1, compress_cos.shape[-1]),
+        compressor_kwargs = dict(
             state_block_table=state_metadata.block_table,
             cu_seqlens=compressor_metadata.query_start_loc,
             seqused=None,
@@ -309,6 +259,37 @@ class Compressor(nn.Module):
             coff=2 if self.overlap else 1,
             norm_eps=self.norm_eps,
         )
+        rope_sin = compress_sin.view(-1, compress_sin.shape[-1])
+        rope_cos = compress_cos.view(-1, compress_cos.shape[-1])
+        if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
+            # A6 uses the delivered compressor plus the shim's RMSNorm+partial-RoPE epilogue.
+            compressed_kv = dsa_cann_ops.compressor(
+                hidden_states,
+                self.wkv.weight,
+                self.wgate.weight,
+                state_cache.squeeze(-2),
+                self.ape,
+                norm_weight=self.norm.weight,
+                rope_sin=rope_sin,
+                rope_cos=rope_cos,
+                rotary_mode=2,
+                cache_mode=1,
+                **compressor_kwargs,
+            )
+        else:
+            compressed_kv = torch.ops._C_ascend.compressor(
+                hidden_states,
+                self.wkv.weight,
+                self.wgate.weight,
+                state_cache.squeeze(-2),
+                self.ape,
+                self.norm.weight,
+                rope_sin,
+                rope_cos,
+                rotary_mode=2,
+                cache_mode=1,
+                **compressor_kwargs,
+            )
         # On delivered A6 compressor, dummy decode metadata can map compressed
         # positions to reserved null block 0; mask them to -1 for KV scatter.
         if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
