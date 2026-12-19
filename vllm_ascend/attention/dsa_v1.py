@@ -829,6 +829,12 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             else SAS_METADATA_BUFFER_SIZE
         )
+        # The packaged metadata operators publish a larger int32 layout than
+        # the in-tree ones; the hardware profile carries that ABI size (2048 on
+        # the delivered stack, 1024 elsewhere).
+        delivered_metadata_size = get_current_hardware_profile().smla_metadata_size
+        self.sas_metadata_buffer_size = max(self.sas_metadata_buffer_size, delivered_metadata_size)
+        self.qli_metadata_buffer_size = max(QLI_METADATA_BUFFER_SIZE, delivered_metadata_size)
         scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
@@ -901,8 +907,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.sas_metadata_buffer: torch.Tensor = torch.zeros(
             self.sas_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
+        # The delivered QLI metadata operator publishes a larger int32 layout
+        # than the in-tree one; size the buffer for the larger output.
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            QLI_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            self.qli_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -1600,8 +1608,11 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 cmp_ratio=1,
                 ori_mask_mode=0 if dspark_swa_indices is not None else 4,
                 cmp_mask_mode=3,
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
+                # Contract: when ori_mask_mode != 4, ori_win_left/right must be -1
+                # (the window is expressed by dspark_swa_indices); otherwise
+                # aclnnSparseFlashMla reports EZ0027.
+                ori_win_left=(-1 if dspark_swa_indices is not None else ori_win_left),
+                ori_win_right=(-1 if dspark_swa_indices is not None else ori_win_right),
                 layout_q="TND",
                 layout_kv=_dsa_layout_kv(self.vllm_config),
                 has_ori_kv=True,
@@ -1609,10 +1620,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             if not has_prefill:
                 assert self.spec_sas_metadata is not None
-                self.spec_sas_metadata[draft_index - 1][: self.sas_metadata_buffer_size].copy_(
-                    result[: self.sas_metadata_buffer_size]
-                )
-                return self.spec_sas_metadata[draft_index - 1]
+                spec_metadata = self.spec_sas_metadata[draft_index - 1]
+                spec_metadata[: result.numel()].copy_(result)
+                return spec_metadata
             return result
 
         if build_dspark_swa is not None:
@@ -1762,8 +1772,10 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 cmp_ratio=cmp_ratio,
                 ori_mask_mode=0 if dspark_swa else 4,
                 cmp_mask_mode=3,  # 3:causal
-                ori_win_left=ori_win_left,
-                ori_win_right=ori_win_right,
+                # Contract: when ori_mask_mode != 4, the window parameters must be -1
+                # (this path uses dspark_swa indices).
+                ori_win_left=(-1 if dspark_swa else ori_win_left),
+                ori_win_right=(-1 if dspark_swa else ori_win_right),
                 layout_q="TND",
                 layout_kv=_dsa_layout_kv(self.vllm_config),
                 has_ori_kv=True,
@@ -1778,7 +1790,9 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             if key not in self._sas_variant_buffers:
                 self._sas_variant_buffers[key] = torch.empty_like(output)
             output = self._sas_variant_buffers[key]
-        output[: self.sas_metadata_buffer_size] = sas_metadata
+        # Copy by actual numel: the delivered metadata op and the in-tree one
+        # publish different int32 layout sizes.
+        output[: sas_metadata.numel()] = sas_metadata
         if use_specialized_metadata:
             metadata_cache[output_key] = output
         return output
@@ -2028,7 +2042,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
 
         qli_metadata = metadata_cache.get("qli")
         if qli_metadata is None:
-            qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+            qli_metadata_kwargs = dict(
                 num_heads_q=self.model_config.hf_config.index_n_heads,  # 64
                 num_heads_k=1,
                 head_dim=self.model_config.hf_config.index_head_dim,  # 128
@@ -2046,9 +2060,23 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
                 cmp_ratio=4,
                 device=str(self.seqused_q.device),
             )
+            if DeviceOperator.get_dsa_lightning_indexer_op() is not None:
+                qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata_op(**qli_metadata_kwargs)
+            else:
+                qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**qli_metadata_kwargs)
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer[:QLI_METADATA_BUFFER_SIZE] = qli_metadata
+        # The delivered metadata publishes 2048 int32 while the in-tree one
+        # returns 1024; copy whatever arrived and refuse to truncate, matching
+        # the SAS sibling above. The buffer is a graph-visible address, so it is
+        # never rebound -- only its prefix is refreshed.
+        metadata_size = qli_metadata.numel()
+        if metadata_size > self.qli_metadata_buffer.numel():
+            raise ValueError(
+                f"QLI metadata exceeds persistent buffer capacity: size={metadata_size}, "
+                f"capacity={self.qli_metadata_buffer.numel()}"
+            )
+        self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
         if use_specialized_metadata:
             metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer
@@ -2264,13 +2292,83 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
         if isinstance(self.wo_a, AscendDeepseekV4GroupedWoAWithLoRA):
             return self.wo_a(o_proj_input)
+        weight = self.wo_a.weight
+        weight_scale = getattr(self.wo_a, "weight_scale", None)
+        if weight.ndim == 2:
+            n_groups = o_proj_input.shape[1]
+            group_hidden = o_proj_input.shape[2]
+            weight = self._wo_a_batched_weight(n_groups, group_hidden)
+            if weight_scale is not None:
+                weight_scale = self._wo_a_batched_scale(n_groups)
         return grouped_wo_a_projection(
             o_proj_input,
-            self.wo_a.weight,
-            getattr(self.wo_a, "weight_scale", None),
+            weight,
+            weight_scale,
             self.n_local_groups,
             self.support_fp8_attention,
         )
+
+    def _wo_a_batched_weight(self, n_groups: int, group_hidden: int) -> torch.Tensor:
+        """Return wo_a.weight in the batched-matmul layout ``[group, input, rank]``.
+
+        ``npu_transpose_{quant_,}batchmatmul`` index the weight's last axis as the
+        output dim, so a plain 2D ``(out, in)`` linear weight has to be regrouped.
+        Native FP8 exports already store the grouped layout; modelslim exports keep
+        the 2D layout, so regroup once and cache the result per loaded weight.
+        """
+        weight = self.wo_a.weight
+        cache = getattr(self, "_wo_a_bmm_weight_cache", None)
+        if cache is not None and cache[0] == weight.data_ptr() and cache[1] == (n_groups, group_hidden):
+            return cache[2]
+        dim0, dim1 = weight.shape
+        if dim1 == group_hidden and dim0 % n_groups == 0:
+            # (out, in) linear weight kept in its checkpoint orientation.
+            batched = weight.reshape(n_groups, dim0 // n_groups, dim1).transpose(1, 2)
+        elif dim0 == group_hidden and dim1 % n_groups == 0:
+            # Quant methods transpose the weight to (in, out) for the NPU matmul.
+            batched = weight.reshape(dim0, n_groups, dim1 // n_groups).permute(1, 0, 2)
+        else:
+            raise ValueError(
+                f"wo_a weight shape {tuple(weight.shape)} does not match the o_proj input "
+                f"(groups={n_groups}, group_hidden={group_hidden})."
+            )
+        batched = batched.contiguous()
+        self._wo_a_bmm_weight_cache = (weight.data_ptr(), (n_groups, group_hidden), batched)
+        return batched
+
+    def _wo_a_batched_scale(self, n_groups: int) -> torch.Tensor:
+        """Return the MX weight scale in the ``[group, in/64, rank, 2]`` layout."""
+        scale = self.wo_a.weight_scale
+        if scale.ndim == 4:
+            return scale
+        cache = getattr(self, "_wo_a_bmm_scale_cache", None)
+        if cache is not None and cache[0] == scale.data_ptr() and cache[1] == n_groups:
+            return cache[2]
+        if scale.ndim == 3:
+            # (in/64, out, 2) layout produced by MXFP8 weight post-processing.
+            if scale.shape[1] % n_groups != 0 or scale.shape[2] != 2:
+                raise ValueError(f"wo_a weight_scale {tuple(scale.shape)} is incompatible with n_groups={n_groups}")
+            packed = scale.reshape(scale.shape[0], n_groups, scale.shape[1] // n_groups, 2)
+            batched = packed.permute(1, 0, 2, 3)
+        elif scale.ndim == 2:
+            rows, cols = scale.shape
+            if rows % n_groups != 0 or cols % 2 != 0:
+                raise ValueError(f"wo_a weight_scale {tuple(scale.shape)} is incompatible with n_groups={n_groups}")
+            batched = scale.reshape(n_groups, rows // n_groups, cols // 2, 2).transpose(1, 2)
+        else:
+            raise ValueError(f"wo_a weight_scale has unsupported shape {tuple(scale.shape)}")
+        batched = batched.contiguous()
+        self._wo_a_bmm_scale_cache = (scale.data_ptr(), n_groups, batched)
+        return batched
+
+    def reset_weight_dependent_caches(self) -> None:
+        """Drop regrouped wo_a copies derived from the current weight values.
+
+        In-place reloads (``copy_`` during RL weight transfer or sleep/wake) keep
+        the parameter address, so the cached layout has to be rebuilt.
+        """
+        self._wo_a_bmm_weight_cache = None
+        self._wo_a_bmm_scale_cache = None
 
     def reserve_oproj_buffers(self, device: torch.device, dtype: torch.dtype) -> None:
         """Reserve graph-stable OTP storage before KV cache capacity is measured."""
@@ -2483,15 +2581,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         cos = req_metadata.cos[layer_name]
         sin = req_metadata.sin[layer_name]
 
-        negate_sin = get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
-        sin_arg = sin[:actual_tokens] if negate_sin else -sin[:actual_tokens]
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            o_proj_input[:actual_tokens].unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            o_proj_input[:actual_tokens],
             cos[:actual_tokens],
-            sin_arg,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
-            negate_sin=negate_sin,
+            sin[:actual_tokens],
+            start=self.nope_head_dim,
+            end=self.head_dim,
+            inverse=True,
         )
 
         # o
@@ -2543,12 +2639,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             qr_pertoken_scale = None
         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
 
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            q.unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            q,
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
 
         # win kv & tok_dis
@@ -2568,12 +2664,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
 
-            torch.ops._C_ascend.inplace_partial_rotary_mul(
-                kv.unsqueeze(1),
+            DeviceOperator.apply_partial_rotary_inplace(
+                kv,
                 cos,
                 sin,
-                rotary_mode="interleave",
-                partial_slice=[self.nope_head_dim, self.head_dim],
+                start=self.nope_head_dim,
+                end=self.head_dim,
             )
 
             # swa exec kv
@@ -2682,12 +2778,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             kv = self.kv_norm(kv)
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
-            torch.ops._C_ascend.inplace_partial_rotary_mul(
-                kv.unsqueeze(1),
+            DeviceOperator.apply_partial_rotary_inplace(
+                kv,
                 cos,
                 sin,
-                rotary_mode="interleave",
-                partial_slice=[self.nope_head_dim, self.head_dim],
+                start=self.nope_head_dim,
+                end=self.head_dim,
             )
             self._write_kv_cache(swa_kv_cache, kv, slot_mapping, quantize=False)
 
@@ -2719,12 +2815,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             tail_overlap_output = overlap_result, e_tail_overlap_done
 
         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            q.unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            q,
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
 
         return q, qr, qr_pertoken_scale, tail_overlap_output

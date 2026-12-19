@@ -23,6 +23,7 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device import dsa_cann_ops
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
@@ -287,7 +288,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if text_bias is not None and text_bias.dtype != router_logits.dtype:
                 text_bias = text_bias.to(router_logits.dtype)
             expert_replica_routing_table = self._get_gating_map_table()
-            topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+            hash_kwargs = dict(
                 x=router_logits,
                 k=self.top_k,
                 bias=text_bias,
@@ -302,11 +303,25 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 renorm=0,
                 norm_type=2,
                 out_flag=False,
-                bias_vl=bias_vl,
-                image_sentinel_lo=self.image_sentinel_lo,
-                image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
-                expert_replica_routing_table=expert_replica_routing_table,
             )
+            use_pta_hash = (
+                get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
+                and bias_vl is None
+                and expert_replica_routing_table is None
+            )
+            if use_pta_hash:
+                # A6 text-only hash routing goes through PTA npu_moe_gating_top_k
+                # (same kernel, hash args input_ids/tid2eid carried by its schema).
+                # Vision rows and EPLB replica tables keep the in-tree custom op.
+                topk_weights, topk_ids, _ = dsa_cann_ops.moe_gating_top_k_hash_npu(**hash_kwargs)
+            else:
+                topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+                    **hash_kwargs,
+                    bias_vl=bias_vl,
+                    image_sentinel_lo=self.image_sentinel_lo,
+                    image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
+                    expert_replica_routing_table=expert_replica_routing_table,
+                )
             return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
         norm_type = 0 if self.scoring_func == "softmax" else 1
         if self.e_score_correction_bias is not None and self.e_score_correction_bias.dtype != router_logits.dtype:

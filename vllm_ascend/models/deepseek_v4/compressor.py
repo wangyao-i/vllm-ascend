@@ -40,6 +40,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.device import dsa_cann_ops
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.deepseek_v4_compressor import get_or_build_projected_owners
 from vllm_ascend.ops.linear import AscendReplicatedLinear
@@ -191,6 +192,8 @@ class Compressor(nn.Module):
             raise ValueError(
                 f"Only support compress_ratio in [4, 128]. Got unsupported compress_ratio: {compress_ratio}"
             )
+        if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
+            dsa_cann_ops.warmup_cann_ops()
 
     def _compute_metadata(
         self,
@@ -246,15 +249,7 @@ class Compressor(nn.Module):
                 owners=owners,
             )
             return compressed_kv, slot_mapping
-        compressed_kv = torch.ops._C_ascend.compressor(
-            hidden_states,
-            self.wkv.weight,
-            self.wgate.weight,
-            state_cache.squeeze(-2),
-            self.ape,
-            self.norm.weight,
-            compress_sin.view(-1, compress_sin.shape[-1]),
-            compress_cos.view(-1, compress_cos.shape[-1]),
+        compressor_kwargs = dict(
             state_block_table=state_metadata.block_table,
             cu_seqlens=compressor_metadata.query_start_loc,
             seqused=None,
@@ -263,7 +258,44 @@ class Compressor(nn.Module):
             cmp_ratio=self.compress_ratio,
             coff=2 if self.overlap else 1,
             norm_eps=self.norm_eps,
-            rotary_mode=2,
-            cache_mode=1,
         )
+        rope_sin = compress_sin.view(-1, compress_sin.shape[-1])
+        rope_cos = compress_cos.view(-1, compress_cos.shape[-1])
+        if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
+            # A6 uses the delivered compressor plus the shim's RMSNorm+partial-RoPE epilogue.
+            compressed_kv = dsa_cann_ops.compressor(
+                hidden_states,
+                self.wkv.weight,
+                self.wgate.weight,
+                state_cache.squeeze(-2),
+                self.ape,
+                norm_weight=self.norm.weight,
+                rope_sin=rope_sin,
+                rope_cos=rope_cos,
+                rotary_mode=2,
+                cache_mode=1,
+                **compressor_kwargs,
+            )
+        else:
+            compressed_kv = torch.ops._C_ascend.compressor(
+                hidden_states,
+                self.wkv.weight,
+                self.wgate.weight,
+                state_cache.squeeze(-2),
+                self.ape,
+                self.norm.weight,
+                rope_sin,
+                rope_cos,
+                rotary_mode=2,
+                cache_mode=1,
+                **compressor_kwargs,
+            )
+        # On delivered A6 compressor, dummy decode metadata can map compressed
+        # positions to reserved null block 0; mask them to -1 for KV scatter.
+        if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
+            if slot_mapping.ndim == 1:
+                in_null_block = (slot_mapping >= 0) & (slot_mapping < compressor_metadata.storage_block_size)
+                slot_mapping = slot_mapping.masked_fill(in_null_block, -1)
+            else:
+                slot_mapping = torch.where(slot_mapping[:, :1] == 0, -1, slot_mapping)
         return compressed_kv, slot_mapping
