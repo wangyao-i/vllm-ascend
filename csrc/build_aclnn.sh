@@ -238,8 +238,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
         "moe_gating_top_k_hash"
         #"compressor"  # A6: served by delivered cann_ops_transformer.compressor
         "compressor_metadata"
-        "hc_post"
-        "hc_pre"
+        #"hc_post"  # A6: served by PTA torch_npu.npu_mhc_post
+        #"hc_pre"   # A6: served by delivered cann_ops_transformer.mhc_pre_sinkhorn
         "swiglu_group_quant"
         "grouped_matmul_situ_quant"
         "indexer_compress_epilog_v2"

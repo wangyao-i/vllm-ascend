@@ -109,11 +109,8 @@ bool CompleteCoreRowTiling(CoreRowTiling &rowTiling, int64_t rowFactor)
     return true;
 }
 
-uint64_t SelectPremixML1Size(int64_t bs, uint64_t mDimNum, uint64_t kSize, uint64_t aivPerAic)
+uint64_t SelectPremixML1Size(int64_t bs, uint64_t mDimNum, uint64_t kSize)
 {
-    // Per-AIV row limit = M_L1_UBAWARE_MAX_SIZE/2 scaled by the ratio:
-    // A5 (aivPerAic=2) -> 208 (unchanged); A6 (1) -> 104, keeping UB usage constant.
-    const uint64_t mUbAwareMax = M_L1_UBAWARE_MAX_SIZE / 2U * aivPerAic;
     uint64_t bestM = M_L1_MAX_SIZE;
     uint64_t bestCost = ~static_cast<uint64_t>(0);
     for (uint64_t mL1Size = M_L1_MAX_SIZE; mL1Size >= AscendC::BLOCK_CUBE;
@@ -131,7 +128,7 @@ uint64_t SelectPremixML1Size(int64_t bs, uint64_t mDimNum, uint64_t kSize, uint6
             bestM = mL1Size;
         }
     }
-    return std::min(bestM, mUbAwareMax);
+    return std::min(bestM, M_L1_UBAWARE_MAX_SIZE);
 }
 
 struct PremixUbConfig {
@@ -401,18 +398,6 @@ private:
     double hcEps_ = 0.0;
     double normEps_ = 0.0;
     platform_ascendc::SocVersion socVersion_ = platform_ascendc::SocVersion::ASCEND910B;
-    bool hasPlatformInfo_ = false;
-
-    // Number of AIVs per AIC: 910B (48/24)=2, 960DT (64/64)=1.
-    // The fallback path when platformInfo is unavailable returns 2 to keep the
-    // existing A5 tiling unchanged.
-    uint64_t AivPerAic() const
-    {
-        if (!hasPlatformInfo_ || aicCoreNum_ == 0) {
-            return 2U;
-        }
-        return (aivCoreNum_ / aicCoreNum_ < 2U) ? 1U : 2U;
-    }
 };
 
 ge::graphStatus HcPreTilingRegbase::GetPlatformInfo()
@@ -433,7 +418,6 @@ ge::graphStatus HcPreTilingRegbase::GetPlatformInfo()
         ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSizePlatForm);
         ubSize_ = ubSizePlatForm;
         socVersion_ = ascendcPlatform.GetSocVersion();
-        hasPlatformInfo_ = true;
     }
     return ge::GRAPH_SUCCESS;
 }
@@ -625,7 +609,7 @@ ge::graphStatus HcPreTilingRegbase::CalcRegbaseCommonTiling(bool hasPreMix, bool
                return ge::GRAPH_FAILED);
     RowAndDTiling rowAndDTiling;
     PremixUbTiling ubTiling;
-    ubTiling.mUbSize = CeilDiv(tilingData_.get_mL1Size(), static_cast<int64_t>(AivPerAic()));
+    ubTiling.mUbSize = CeilDiv(tilingData_.get_mL1Size(), HALF_SPLIT);
     ubTiling.kUbSize = tilingData_.get_kL1Size() / HALF_SPLIT;
     ubTiling.bufferPool0Size = static_cast<int64_t>(ubSize_);
     if (hasPreMix) {
@@ -659,7 +643,7 @@ ge::graphStatus HcPreTilingRegbase::InitPremixUbConfig(bool isKSplit, PremixUbCo
     config.hcMult = hcMult_;
     config.hcMultAlign = RoundUp(hcMult_, BLOCK_SIZE / sizeof(float));
     config.kBlockNum = tilingData_.get_cubeBlockDimK();
-    config.maxMRows = CeilDiv(tilingData_.get_mL1Size(), static_cast<int64_t>(AivPerAic()));
+    config.maxMRows = CeilDiv(tilingData_.get_mL1Size(), HALF_SPLIT);
     config.isKSplit = isKSplit;
     config.d = d_;
     config.kL1Size = tilingData_.get_kL1Size();
@@ -760,12 +744,11 @@ ge::graphStatus HcPreTilingRegbase::CalcOpTiling()
         std::min(A_L1_SIZE / tilingData_.get_mL1Size(), K_L1_MAX_SIZE) / K_L1_ALIGN * K_L1_ALIGN);
 
     tilingData_.set_cvLoopKSize(1024);
-    tilingData_.set_aivPerAic(static_cast<int64_t>(AivPerAic()));
     const bool isKSplit = kDimNum != 1;
     if (!isKSplit && hasPreMix) {
         mDimNum = aicCoreNum_;
         tilingData_.set_cubeBlockDimM(mDimNum);
-        tilingData_.set_mL1Size(SelectPremixML1Size(bs_, mDimNum, kSize, AivPerAic()));
+        tilingData_.set_mL1Size(SelectPremixML1Size(bs_, mDimNum, kSize));
         tilingData_.set_kL1Size(
             std::min(A_L1_SIZE / tilingData_.get_mL1Size(), K_L1_MAX_SIZE) / K_L1_ALIGN * K_L1_ALIGN);
     }

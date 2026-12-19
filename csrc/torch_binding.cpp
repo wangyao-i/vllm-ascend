@@ -1598,6 +1598,7 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_npu(
     return output;
 }
 
+#ifndef ASCEND_PLATFORM_960
 at::Tensor construct_hc_post_output_tensor(const at::Tensor& residual)
 {
     constexpr int64_t SIZE = 8;
@@ -1784,6 +1785,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_npu(
     check_hc_pre_shape_and_dtype(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult);
     return run_hc_pre_fusion(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps);
 }
+#endif
 
 void inplace_partial_rotary_mul_npu(at::Tensor & x, const at::Tensor &r1, const at::Tensor &r2, c10::string_view rotary_mode, at::IntArrayRef partial_slice, bool negate_sin)
 {
@@ -3525,6 +3527,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         );
     ops.impl("npu_sparse_attn_sharedkv_metadata", torch::kPrivateUse1, &vllm_ascend::npu_sparse_attn_sharedkv_metadata_npu);
 
+#ifndef ASCEND_PLATFORM_960
+    // A6: mHC pre/post are served by delivered mhc_pre_sinkhorn and PTA npu_mhc_post.
     ops.def(
           "npu_hc_post("
             "Tensor x, "
@@ -3552,6 +3556,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         ") -> (Tensor y, Tensor post, Tensor comb_frag, Tensor pre)"
         );
     ops.impl("npu_hc_pre_v3", torch::kPrivateUse1, &vllm_ascend::npu_hc_pre_v3_npu);
+#endif
 
 #ifndef ASCEND_PLATFORM_960
     // A6: inplace_partial_rotary_mul custom op is not built (csrc/build_aclnn.sh);

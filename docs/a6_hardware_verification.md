@@ -32,14 +32,12 @@ This document lists the items from the `0d7df79c3..5dd1a93db` review that **cann
 - [ ] **`grouped_matmul_situ_quant` on A6** (`csrc/moe/grouped_matmul_situ_quant/`)
   - `op_host/CMakeLists.txt:1` omits `ascend960dt`/`ascend960pr`, and `grouped_matmul_situ_quant.cpp:41`, `gmsq_vcv_controller.h:18`, `situ_epilogue.h:19` guard the kernel body under `__NPU_ARCH__ == 3510`.
   - Decision needed: either **remove** `grouped_matmul_situ_quant` from A6 `build_aclnn.sh` + `*_def.cpp`, or complete `9201`/`9202` support and run a numeric check.
-- [ ] **`hc_pre` / `scatter_nd_update_sk` host tiling dispatch**
-  - `csrc/moe/hc_pre/op_host/hc_pre_tiling.cpp:591` and `csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.cpp:530` check `SocVersion::ASCEND950` only.
-  - Confirm on A6 whether `dav-9201`/`9202` defines `__DAV_C310__` and runs regbase tiling keys `1000-1003` or legacy keys `0/1`, and verify `hc_pre` & `scatter_nd_update_sk` run numerically cleanly on A6 and A5 (with `tilingData->aivPerAic` fix in `hc_pre_m_*_arch35.h`).
-- [ ] **`hc_pre` 1:1 `FLAG_ID_MAX` cross-core syncs & `mUbAwareMax = 104`**
-  - Confirm A6 (1:1 AIC:AIV) does not hang (507014) on `CrossCoreSetFlag/WaitFlag(flag + FLAG_ID_MAX)`.
-  - Confirm `mL1Size = 104` (not 16-aligned) executes cleanly on A5/A6; otherwise align down to `96`.
-- [ ] **`hc_pre` / `hc_post` on GLM-5-Next & DSV4.1**
-  - Check whether A6 runs GLM-5-Next (`npu_hc_pre_v2` / `npu_hc_post`) or DSV4.1 (`npu_hc_post`). If migrated to delivered `mhc_pre_sinkhorn` / PTA `npu_mhc_post`, `hc_pre` and `hc_post` can later be removed from A6 `build_aclnn.sh`.
+- [ ] **`scatter_nd_update_sk` host tiling dispatch**
+  - `csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.cpp:530` checks `SocVersion::ASCEND950` only.
+  - Confirm on A6 whether `dav-9201`/`9202` defines `__DAV_C310__` and runs regbase tiling keys `1000-1003` or legacy keys `0/1`, and verify `scatter_nd_update_sk` runs numerically cleanly on A6 and A5.
+- [ ] **`hc_pre` / `hc_post` removed from A6 build**
+  - `csrc/moe/hc_pre/` and `csrc/moe/hc_post/op_host/hc_post_def.cpp` have been reverted to `main`, removed from A6 `build_aclnn.sh`, and guarded by `#ifndef ASCEND_PLATFORM_960` in `csrc/torch_binding*.cpp`.
+  - Verify on A6 that DeepSeek-V4, DeepSeek-V4.1, and GLM-5-Next all run cleanly via delivered `mhc_pre_sinkhorn` (`hc_mult == 4, hc_sinkhorn_iters == 20`) and PTA `torch_npu.npu_mhc_post`.
 
 ---
 

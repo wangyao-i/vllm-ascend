@@ -48,10 +48,7 @@ public:
         wL1_ = l1Buffer.Get<float>()[L1_BUF_NUM * L1_BUF_OFFSET];
 
         pipe->InitBuffer(xQue, DOUBLE_BUFFER, tilingData->mUbSize * RoundUp<T>(tilingData->kUbSize) * sizeof(T));
-        // Rows per AIV: half a block on A5 (1 cube : 2 vector), the full block
-        // on A6 (1:1). Use the runtime ratio instead of hardcoding 2 (which
-        // would compute only half the rows on A6).
-        uint64_t maxMRows = CeilDiv(tilingData->mL1Size, tilingData->aivPerAic);
+        uint64_t maxMRows = CeilDiv(tilingData->mL1Size, 2);
         uint64_t dPerCore = tilingData->multCoreSplitKSize / tilingData->hcMult;
         uint64_t maxGroupK =
             AscendC::Std::min((uint64_t)tilingData->kL1Size, AscendC::Std::min(dPerCore, (uint64_t)tilingData->d));
@@ -69,7 +66,7 @@ public:
         xNd2NzLocal = nd2NzBuf.Get<float>();
         yAccLocal = yAccBuf.Get<float>();
         if ASCEND_IS_AIC {
-            mmService_.Init(tilingData->aivPerAic);
+            mmService_.Init();
             CrossCoreSetFlag<SYNC_MODE4, PIPE_MTE1>(SYNC_AIC_AIV_FLAG);
             CrossCoreSetFlag<SYNC_MODE4, PIPE_MTE1>(SYNC_AIC_AIV_FLAG + FLAG_ID_MAX);
             CrossCoreSetFlag<SYNC_MODE4, PIPE_MTE1>(SYNC_AIC_AIV_FLAG);
@@ -80,13 +77,9 @@ public:
     __aicore__ inline void Process()
     {
         int64_t curBlockIdx = GetBlockIdx();
-        // AIVs per AIC: 910B (48/24)=2, 960DT (64/64)=1. The AIV GetBlockIdx()
-        // is expanded by this ratio (cube*ratio+sub), so dividing by it yields
-        // the logical block index.
-        const int64_t subBlockNum = GetSubBlockNum();
         int64_t logicalBlockIdx = curBlockIdx;
         if ASCEND_IS_AIV {
-            logicalBlockIdx = curBlockIdx / subBlockNum;
+            logicalBlockIdx = curBlockIdx / 2;
         }
         int64_t activeBlockNum = tilingData->cubeBlockDimM * tilingData->cubeBlockDimK;
         if (logicalBlockIdx >= activeBlockNum) {
@@ -113,7 +106,7 @@ public:
         uint64_t dCoreSize = AscendC::Std::min(dPerCore, (uint64_t)tilingData->d - dCoreStart);
         uint64_t dGroupCount = CeilDiv(dCoreSize, tilingData->kL1Size);
         uint64_t nd2NzBufSize = CeilAlign(tilingData->mUbSize, C0_SIZE) * RoundUp<float>(tilingData->kUbSize);
-        uint64_t yAccSliceSize = CeilDiv(tilingData->mL1Size, subBlockNum) * RoundUp<float>(tilingData->kUbSize);
+        uint64_t yAccSliceSize = CeilDiv(tilingData->mL1Size, 2) * RoundUp<float>(tilingData->kUbSize);
         int64_t bufferIdx = 0;
         if ASCEND_IS_AIV {
             SetFlag<HardEvent::MTE3_V>(static_cast<event_t>(0));
@@ -122,15 +115,13 @@ public:
 
         for (uint64_t roundIdx = 0; roundIdx < coreRound; ++roundIdx, mGmOffset += tilingData->mL1Size) {
             uint64_t mReal = AscendC::Std::min((uint64_t)tilingData->bs - mGmOffset, (uint64_t)tilingData->mL1Size);
-            // Split rows across sub-blocks: two halves on A5 (bit-identical to
-            // before), the full block on A6.
-            uint64_t rowsPerSub = CeilDiv(mReal, static_cast<uint64_t>(subBlockNum));
+            uint64_t firstHalfRows = CeilDiv(mReal, 2);
             uint64_t localRowOffset = 0;
-            uint64_t localRows = rowsPerSub;
+            uint64_t localRows = firstHalfRows;
             if ASCEND_IS_AIV {
-                if (GetSubBlockIdx() != 0) {
-                    localRowOffset = rowsPerSub;
-                    localRows = mReal - rowsPerSub;
+                if (curBlockIdx & 1) {
+                    localRowOffset = firstHalfRows;
+                    localRows = mReal - firstHalfRows;
                 }
             }
             if ASCEND_IS_AIV {
