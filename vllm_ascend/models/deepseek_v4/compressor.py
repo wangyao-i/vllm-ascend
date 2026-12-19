@@ -306,15 +306,15 @@ class Compressor(nn.Module):
             start_pos=compressor_metadata.start_pos,
             rope_head_dim=self.rope_head_dim,
             cmp_ratio=self.compress_ratio,
-            coff=self.coff,
+            coff=2 if self.overlap else 1,
             norm_eps=self.norm_eps,
         )
-        # The scheduler reserves physical block 0 as the null page. Dummy
-        # decode metadata can nevertheless produce compressed positions in
-        # that block. Preserve the skip-write convention used by KV scatter.
-        if slot_mapping.ndim == 1:
-            in_null_block = (slot_mapping >= 0) & (slot_mapping < compressor_metadata.storage_block_size)
-            slot_mapping = slot_mapping.masked_fill(in_null_block, -1)
-        else:
-            slot_mapping = torch.where(slot_mapping[:, :1] == 0, -1, slot_mapping)
+        # On delivered A6 compressor, dummy decode metadata can map compressed
+        # positions to reserved null block 0; mask them to -1 for KV scatter.
+        if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
+            if slot_mapping.ndim == 1:
+                in_null_block = (slot_mapping >= 0) & (slot_mapping < compressor_metadata.storage_block_size)
+                slot_mapping = slot_mapping.masked_fill(in_null_block, -1)
+            else:
+                slot_mapping = torch.where(slot_mapping[:, :1] == 0, -1, slot_mapping)
         return compressed_kv, slot_mapping

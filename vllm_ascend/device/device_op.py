@@ -407,14 +407,6 @@ class BaseDeviceAdaptor:
         quant_mode: int = -1,
         act_quant_type: torch.dtype | None = None,
     ):
-        routing_kwargs = {}
-        # Packed MXFP4 has uint8 storage, but the routing operator needs its logical dtype.
-        if (
-            hidden_states.dtype == torch.uint8
-            and act_quant_type is not None
-            and act_quant_type == getattr(torch_npu, "float4_e2m1fn_x2", None)
-        ):
-            routing_kwargs["x_dtype"] = act_quant_type
         return torch_npu.npu_moe_init_routing_v2(
             hidden_states,
             topk_ids,
@@ -425,7 +417,6 @@ class BaseDeviceAdaptor:
             expert_tokens_num_flag=expert_tokens_num_flag,
             active_expert_range=active_expert_range,
             quant_mode=quant_mode,
-            **routing_kwargs,
         )
 
     @staticmethod
@@ -958,16 +949,10 @@ class BaseDeviceAdaptor:
     @staticmethod
     def unpack_dsa_indexer_kv_cache(kv_cache):
         """Unpack indexer kv_cache tuple.
-
-        The layout follows the *profile capability*, not the device family: any
-        profile that advertises ``DSV4_COMPRESSED_CACHE`` (A5, and A6 here)
-        appends ``indexer_full_cache`` as a seventh element. Slice the common
-        prefix and take the tail only when it is actually there, so both the
-        6-element and the 7-element tuples unpack correctly.
-        """
-        _, _, _, indexer_state_cache, indexer_k_cache, indexer_scale_cache = kv_cache[:6]
-        indexer_full_cache = kv_cache[6] if len(kv_cache) > 6 else None
-        return indexer_state_cache, indexer_k_cache, indexer_scale_cache, indexer_full_cache
+        Non-A5: returns (state_cache, k_cache, scale_cache, None).
+        A5: returns (state_cache, k_cache, scale_cache, full_cache)."""
+        _, _, _, indexer_state_cache, indexer_k_cache, indexer_scale_cache = kv_cache
+        return indexer_state_cache, indexer_k_cache, indexer_scale_cache, None
 
     @staticmethod
     def unpack_dsa_forward_kv_cache(kv_cache, compress_ratio):
@@ -1070,9 +1055,6 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def npu_gemma_rms_norm(x, weight, variance_epsilon):
-        if not get_current_hardware_profile().supports(HardwareCapability.GEMMA_RMS_NORM_OP):
-            x, _ = torch_npu.npu_rms_norm(x, 1.0 + weight, variance_epsilon)
-            return x
         x, _ = torch.ops._C_ascend.npu_gemma_rms_norm(x, weight, variance_epsilon)
         return x
 
@@ -2322,6 +2304,46 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
     """
 
     @staticmethod
+    def npu_moe_init_routing(
+        hidden_states,
+        topk_ids,
+        *,
+        scale=None,
+        active_num: int,
+        expert_num: int,
+        expert_tokens_num_type: int = 1,
+        expert_tokens_num_flag: bool = True,
+        active_expert_range=None,
+        quant_mode: int = -1,
+        act_quant_type: torch.dtype | None = None,
+    ):
+        routing_kwargs = {}
+        # Packed MXFP4 has uint8 storage, but the routing operator needs its logical dtype.
+        if (
+            hidden_states.dtype == torch.uint8
+            and act_quant_type is not None
+            and act_quant_type == getattr(torch_npu, "float4_e2m1fn_x2", None)
+        ):
+            routing_kwargs["x_dtype"] = act_quant_type
+        return torch_npu.npu_moe_init_routing_v2(
+            hidden_states,
+            topk_ids,
+            scale=scale,
+            active_num=active_num,
+            expert_num=expert_num,
+            expert_tokens_num_type=expert_tokens_num_type,
+            expert_tokens_num_flag=expert_tokens_num_flag,
+            active_expert_range=active_expert_range,
+            quant_mode=quant_mode,
+            **routing_kwargs,
+        )
+
+    @staticmethod
+    def npu_gemma_rms_norm(x, weight, variance_epsilon):
+        x, _ = torch_npu.npu_rms_norm(x, 1.0 + weight, variance_epsilon)
+        return x
+
+    @staticmethod
     def npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs):
         # A -1 marks a route to skip. Taking its absolute value would read expert output row 1.
         return A5DeviceAdaptor.npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs)
@@ -2332,7 +2354,8 @@ class A6DeviceAdaptor(BaseDeviceAdaptor):
         (``indexer_full_cache``) from the separate k/scale caches when the tuple has no
         seventh element, so the fused ``indexer_compress_epilog_v2`` writes both caches."""
         if len(kv_cache) > 6:
-            return BaseDeviceAdaptor.unpack_dsa_indexer_kv_cache(kv_cache)
+            _, _, _, indexer_state_cache, indexer_k_cache, indexer_scale_cache, indexer_full_cache = kv_cache[:7]
+            return indexer_state_cache, indexer_k_cache, indexer_scale_cache, indexer_full_cache
         return A5DeviceAdaptor.unpack_dsa_indexer_kv_cache(kv_cache)
 
     # --- indexer quantisation: fp8 (A5 contract) instead of int8 ---

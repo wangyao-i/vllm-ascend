@@ -31,7 +31,7 @@ def _common(query, weights, source_cache, source_metadata, compress_ratio, quant
     query_start_loc = source_metadata.query_start_loc
     return (
         quantized_query,
-        query_scale.unflatten(-1, (2, 2)).contiguous(),
+        query_scale.view(query.shape[0], query.shape[1], 2, 2),
         weights.float().contiguous(),
         source_cache[0],
         source_cache[1].unflatten(-1, (2, 2)),
@@ -79,7 +79,7 @@ def _qli(
         query_scale,
     )
     common["layout_k"] = "PA_BBND"
-    result = ops.quant_lightning_indexer(
+    indices, _, candidate_out, candidate_length = ops.quant_lightning_indexer(
         q,
         k,
         w,
@@ -91,19 +91,6 @@ def _qli(
         candidate_block_size=(candidate_block_size if is_candidate_source else -1),
         **common,
     )
-    if len(result) == 4:
-        indices, _, candidate_out, candidate_length = result
-    elif len(result) == 2:
-        if is_candidate_source:
-            raise RuntimeError(
-                "Installed quant_lightning_indexer returned 2 values and does not support "
-                "candidate-source mode; upgrade the operator package."
-            )
-        indices, _ = result
-        candidate_out = candidates
-        candidate_length = candidate_lengths
-    else:
-        raise RuntimeError(f"Unexpected quant_lightning_indexer return arity: {len(result)}")
     if is_candidate_source:
         candidate_lengths.copy_(candidate_length)
     selected = prepare_indexer_indices(
@@ -323,13 +310,7 @@ def write_attention_cache(
         quant_mode = "mxfp8_bf16"
     else:
         raise ValueError(f"unsupported A5 cache kind: {kind}")
-    kv_compress_op = getattr(torch.ops._C_ascend, "kv_compress_epilog_v2", None)
-    if kv_compress_op is None:
-        raise RuntimeError(
-            "torch.ops._C_ascend.kv_compress_epilog_v2 is not registered in this build "
-            "(disabled on A6/ASCEND_PLATFORM_960; the A5 packed cache path is unsupported)."
-        )
-    kv_compress_op(
+    torch.ops._C_ascend.kv_compress_epilog_v2(
         cache_arg,
         values.contiguous(),
         flat_slots.contiguous(),

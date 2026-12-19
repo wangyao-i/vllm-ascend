@@ -256,9 +256,6 @@ class HardwareCapability(Enum):
     # Import and register the compiled vLLM-Ascend custom-op library at runtime.
     # This is independent of whether custom ops are enabled by default.
     RUNTIME_CUSTOM_OPS = auto()
-    # The fused Gemma RMSNorm custom op needs aclnnGemmaRmsNorm, which ships no
-    # ascend960dt binary.
-    GEMMA_RMS_NORM_OP = auto()
     # The fused add+RMSNorm+bias custom op needs aclnnAddRmsNormBias, which
     # CANN does not provide for A6 (no libopapi symbol, no ascend960dt kernel).
     ADD_RMS_NORM_BIAS_OP = auto()
@@ -466,7 +463,6 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
-        HardwareCapability.GEMMA_RMS_NORM_OP,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
         HardwareCapability.FOREACH_ADD_V2,
@@ -586,7 +582,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FUSED_MOE_COMPATIBILITY,
                     HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
                     HardwareCapability.GDN_COMPATIBILITY,
-                    HardwareCapability.GEMMA_RMS_NORM_OP,
                     HardwareCapability.IRQ_CPU_RESERVATION,
                     HardwareCapability.LORA_CUSTOM_OPS,
                     HardwareCapability.NPU_TOP_K_TOP_P,
@@ -696,7 +691,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             # - GRAPH_MM_REDUCE_SCATTER_FUSION (AIV comm mode rejected on A6)
             # - FOREACH_ADD_V2 (only in-place V1 exists on A6)
             # - NPU_TOP_K_TOP_P (no ascend960dt TopKTopP binary)
-            # (ATB_EXTENSIONS, ATB_WARMUP, and GEMMA_RMS_NORM_OP are also absent.)
+            # (ATB_EXTENSIONS and ATB_WARMUP are also absent.)
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
